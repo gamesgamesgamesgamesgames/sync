@@ -16,6 +16,7 @@
 		"transform": "tsx src/run-transformers.ts",
 		"steam-enrich": "tsx src/steam-enrich.ts",
 		"steamspy-enrich": "tsx src/steamspy-enrich.ts",
+		"steam-reviews-enrich": "tsx src/steam-reviews-enrich.ts",
 		"test": "vitest run",
 		"test:watch": "vitest"
 	},

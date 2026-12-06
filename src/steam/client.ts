@@ -206,6 +206,36 @@ export class SteamClient {
 	}
 
 	/**
+	 * Fetch only the Metacritic block of an app's details. Shares the
+	 * appdetails rate limiter. Returns null when the request fails or Steam
+	 * doesn't know the app, and `{}` when Steam lists no Metacritic score.
+	 */
+	async getAppMetacritic(
+		appid: number,
+	): Promise<Pick<SteamAppDetails, 'metacritic'> | null> {
+		await this.appDetailsLimiter.wait()
+
+		const url = `https://store.steampowered.com/api/appdetails?appids=${appid}&filters=metacritic`
+		const response = await fetchWithRetry(url, {})
+
+		if (!response.ok) {
+			return null
+		}
+
+		const json = (await response.json()) as Record<
+			string,
+			{ success: boolean; data: Pick<SteamAppDetails, 'metacritic'> | [] }
+		>
+
+		const entry = json[String(appid)]
+		if (!entry || !entry.success) {
+			return null
+		}
+
+		return Array.isArray(entry.data) ? {} : entry.data
+	}
+
+	/**
 	 * Fetch store items in bulk via the IStoreBrowseService/GetItems endpoint.
 	 */
 	async getItems(

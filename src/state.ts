@@ -142,6 +142,12 @@ export class StateManager {
 				enriched_at INTEGER
 			);
 
+			-- When each Steam app's Metacritic score was last fetched (HAP-674).
+			CREATE TABLE IF NOT EXISTS steam_metacritic_checks (
+				steam_id TEXT PRIMARY KEY,
+				checked_at INTEGER NOT NULL
+			);
+
 			-- Games whose org.credit records still need writing. involved is the
 			-- game's IGDB involved_companies as JSON, or NULL until fetched.
 			CREATE TABLE IF NOT EXISTS credit_queue (
@@ -463,6 +469,42 @@ export class StateManager {
 		this.db
 			.prepare('UPDATE steam_map SET enriched_at = ? WHERE igdb_id = ?')
 			.run(Date.now(), igdbId)
+	}
+
+	/** Every distinct Steam app ID mapped to a game, in ascending order. */
+	listSteamIds(): string[] {
+		const rows = this.db
+			.prepare('SELECT DISTINCT steam_id FROM steam_map ORDER BY CAST(steam_id AS INTEGER)')
+			.all() as Array<{ steam_id: string }>
+		return rows.map((row) => row.steam_id)
+	}
+
+	/**
+	 * Steam app IDs whose Metacritic score is due a refresh: never checked
+	 * first, then the oldest checks, skipping any checked after `checkedBefore`.
+	 */
+	getSteamIdsDueForMetacritic(limit: number, checkedBefore: number): string[] {
+		const rows = this.db
+			.prepare(
+				`SELECT DISTINCT sm.steam_id, mc.checked_at
+				 FROM steam_map sm
+				 LEFT JOIN steam_metacritic_checks mc ON mc.steam_id = sm.steam_id
+				 WHERE mc.checked_at IS NULL OR mc.checked_at < ?
+				 ORDER BY mc.checked_at IS NOT NULL, mc.checked_at, CAST(sm.steam_id AS INTEGER)
+				 LIMIT ?`,
+			)
+			.all(checkedBefore, limit) as Array<{ steam_id: string }>
+		return rows.map((row) => row.steam_id)
+	}
+
+	/** Record that a Steam app's Metacritic score was fetched now. */
+	markMetacriticChecked(steamId: string, at: number = Date.now()): void {
+		this.db
+			.prepare(
+				`INSERT INTO steam_metacritic_checks (steam_id, checked_at) VALUES (?, ?)
+				 ON CONFLICT(steam_id) DO UPDATE SET checked_at = excluded.checked_at`,
+			)
+			.run(steamId, at)
 	}
 
 	/** No-op — writes are immediate in SQLite. Kept for API compatibility. */
