@@ -80,4 +80,27 @@ describe('StateManager — steam_map', () => {
 		expect(after?.atUri).toBe('at://1-updated')
 		expect(after?.enrichedAt).toBe(before?.enrichedAt)
 	})
+
+	it('lists distinct Steam IDs in numeric order', () => {
+		state.setSteamMapping('1', '620', 'at://a/g/1')
+		state.setSteamMapping('2', '70', 'at://a/g/2')
+		state.setSteamMapping('3', '620', 'at://a/g/3')
+		expect(state.listSteamIds()).toEqual(['70', '620'])
+	})
+
+	it('queues Metacritic checks: unchecked first, then oldest, skipping fresh ones', () => {
+		state.setSteamMapping('1', '10', 'at://a/g/1')
+		state.setSteamMapping('2', '20', 'at://a/g/2')
+		state.setSteamMapping('3', '30', 'at://a/g/3')
+		state.setSteamMapping('4', '40', 'at://a/g/4')
+		state.markMetacriticChecked('10', 2_000)
+		state.markMetacriticChecked('20', 1_000)
+		state.markMetacriticChecked('40', 9_000)
+
+		expect(state.getSteamIdsDueForMetacritic(10, 5_000)).toEqual(['30', '20', '10'])
+		expect(state.getSteamIdsDueForMetacritic(2, 5_000)).toEqual(['30', '20'])
+
+		state.markMetacriticChecked('30', 8_000)
+		expect(state.getSteamIdsDueForMetacritic(10, 5_000)).toEqual(['20', '10'])
+	})
 })
