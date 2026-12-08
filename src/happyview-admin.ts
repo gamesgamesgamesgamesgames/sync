@@ -39,11 +39,12 @@ export async function connectAdminClient(env: NodeJS.ProcessEnv = process.env): 
 
 /**
  * Whether HappyView refused the caller rather than the input: a 401 or 403, or
- * the 400 a Lua script's `error("unauthorized: ...")` comes back as. Retrying
- * the next batch can't succeed, so callers should stop the run.
+ * a Lua script's `error("unauthorized: ...")`. HappyView returns that as a 500
+ * `script_error` (a 400 on older versions). Retrying the next batch can't
+ * succeed, so callers should stop the run.
  */
 export function isAuthFailure(err: unknown): boolean {
 	if (!(err instanceof ContributionRequestError)) return false
 	if (err.status === 401 || err.status === 403) return true
-	return err.status === 400 && /unauthori[sz]ed/i.test(err.message)
+	return (err.status === 400 || err.status === 500) && /\bunauthori[sz]ed\b/i.test(err.message)
 }
