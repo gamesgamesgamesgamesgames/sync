@@ -262,3 +262,33 @@ describe('ContributionClient.queueAutoAcceptSweep', () => {
 		await expect(client(vi.fn() as unknown as typeof fetch).queueAutoAcceptSweep()).rejects.toThrow(/restore/)
 	})
 })
+
+describe('ContributionClient.callProcedure', () => {
+	function withSession(fetchHandler: (url: string, init: RequestInit) => Promise<Response>) {
+		const c = client(vi.fn() as unknown as typeof fetch)
+		;(c as unknown as { session: unknown }).session = { did: 'did:plc:sync', fetchHandler: vi.fn(fetchHandler) }
+		return c
+	}
+
+	test('posts the input over the session and returns the output', async () => {
+		let seen: { url: string; init: RequestInit } | undefined
+		const c = withSession(async (url, init) => {
+			seen = { url, init }
+			return json(200, { upserted: 2 })
+		})
+		expect(await c.callProcedure('games.gamesgamesgamesgames.putSteamReviews', { games: [] })).toEqual({ upserted: 2 })
+		expect(seen?.url).toBe('https://hv.test/xrpc/games.gamesgamesgamesgames.putSteamReviews')
+		expect(JSON.parse(String(seen?.init.body))).toEqual({ games: [] })
+		expect(new Headers(seen?.init.headers).get('authorization')).toBeNull()
+	})
+
+	test('throws a ContributionRequestError with the status', async () => {
+		const c = withSession(async () => json(400, { error: 'unauthorized: only admins can update review data' }))
+		await expect(c.callProcedure('games.gamesgamesgamesgames.putPopularity', {})).rejects.toMatchObject({ status: 400, operation: 'putPopularity' })
+	})
+
+	test('needs a restored session', async () => {
+		const c = client(vi.fn() as unknown as typeof fetch)
+		await expect(c.callProcedure('games.gamesgamesgamesgames.putPopularity', {})).rejects.toThrow(/restore/)
+	})
+})

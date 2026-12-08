@@ -1,17 +1,7 @@
 import 'dotenv/config'
 
-const HAPPYVIEW_URL = process.env.HAPPYVIEW_URL
-const HAPPYVIEW_API_KEY = process.env.HAPPYVIEW_API_KEY
-
-if (!HAPPYVIEW_URL) {
-	console.error('[steamspy-enrich] HAPPYVIEW_URL is required')
-	process.exit(1)
-}
-
-if (!HAPPYVIEW_API_KEY) {
-	console.error('[steamspy-enrich] HAPPYVIEW_API_KEY is required')
-	process.exit(1)
-}
+import type { ContributionClient } from './contributions/client.js'
+import { connectAdminClient } from './happyview-admin.js'
 
 const STEAMSPY_URL = 'https://steamspy.com/api.php?request=top100in2weeks'
 
@@ -30,42 +20,29 @@ async function fetchTopGames(): Promise<SteamSpyGame[]> {
 	return Object.values(data)
 }
 
-async function upsertPopularity(games: SteamSpyGame[]) {
+async function upsertPopularity(client: ContributionClient, games: SteamSpyGame[]) {
 	if (games.length === 0) return 0
 
-	const payload = {
+	const result = await client.callProcedure<{ upserted: number }>('games.gamesgamesgamesgames.putPopularity', {
 		games: games.map((g) => ({
 			steamId: String(g.appid),
 			ccu: g.ccu,
 		})),
-	}
-
-	const response = await fetch(`${HAPPYVIEW_URL}/xrpc/games.gamesgamesgamesgames.putPopularity`, {
-		method: 'POST',
-		headers: {
-			'Content-Type': 'application/json',
-			'Authorization': `Bearer ${HAPPYVIEW_API_KEY}`,
-		},
-		body: JSON.stringify(payload),
 	})
-
-	if (!response.ok) {
-		const body = await response.text()
-		throw new Error(`putPopularity returned ${response.status}: ${body}`)
-	}
-
-	const result = await response.json() as { upserted: number }
 	return result.upserted
 }
 
 async function main() {
 	console.log('[steamspy-enrich] Starting SteamSpy enrichment run')
 
+	// Authenticate first, so a missing session fails before any SteamSpy call.
+	const client = await connectAdminClient()
+
 	console.log('[steamspy-enrich] Fetching top games from SteamSpy...')
 	const games = await fetchTopGames()
 	console.log(`[steamspy-enrich] Got ${games.length} games, upserting via XRPC...`)
 
-	const upserted = await upsertPopularity(games)
+	const upserted = await upsertPopularity(client, games)
 	console.log(`[steamspy-enrich] Done — upserted ${upserted} popularity entries`)
 }
 

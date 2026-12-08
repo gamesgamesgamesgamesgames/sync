@@ -15,12 +15,15 @@
  * Usage:
  *   npx tsx src/steam-reviews-enrich.ts
  *
- * Env: HAPPYVIEW_URL, HAPPYVIEW_API_KEY (admin), and optionally
+ * Env: HAPPYVIEW_URL, the HappyView client settings and IGDB_ATPROTO_DID
+ * (see happyview-admin.ts; the account must be in ADMIN_DIDS), and optionally
  * METACRITIC_DAILY_LIMIT (default 2000), METACRITIC_REFRESH_DAYS (default 7).
  */
 
 import 'dotenv/config'
 
+import type { ContributionClient } from './contributions/client.js'
+import { connectAdminClient, isAuthFailure } from './happyview-admin.js'
 import { StateManager } from './state.js'
 import { SteamClient } from './steam/client.js'
 import {
@@ -61,25 +64,13 @@ export function toPutItems(entries: PutEntry[]): Record<string, unknown>[] {
 	})
 }
 
-async function putSteamReviews(
-	happyviewUrl: string,
-	apiKey: string,
-	entries: PutEntry[],
-): Promise<number> {
+async function putSteamReviews(client: ContributionClient, entries: PutEntry[]): Promise<number> {
 	let upserted = 0
 	for (const batch of chunk(entries, PUT_BATCH)) {
-		const response = await fetch(`${happyviewUrl}/xrpc/games.gamesgamesgamesgames.putSteamReviews`, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				Authorization: `Bearer ${apiKey}`,
-			},
-			body: JSON.stringify({ games: toPutItems(batch) }),
-		})
-		if (!response.ok) {
-			throw new Error(`putSteamReviews returned ${response.status}: ${await response.text()}`)
-		}
-		const result = (await response.json()) as { upserted: number }
+		const result = await client.callProcedure<{ upserted: number }>(
+			'games.gamesgamesgamesgames.putSteamReviews',
+			{ games: toPutItems(batch) },
+		)
 		upserted += result.upserted
 	}
 	return upserted
@@ -91,14 +82,11 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 }
 
 async function main() {
-	const { HAPPYVIEW_URL, HAPPYVIEW_API_KEY } = process.env
-	if (!HAPPYVIEW_URL || !HAPPYVIEW_API_KEY) {
-		console.error('[steam-reviews] HAPPYVIEW_URL and HAPPYVIEW_API_KEY are required')
-		process.exit(1)
-	}
 	const metacriticLimit = positiveInt(process.env.METACRITIC_DAILY_LIMIT, 2000)
 	const refreshDays = positiveInt(process.env.METACRITIC_REFRESH_DAYS, 7)
 
+	// Authenticate before any Steam request, so a missing session fails fast.
+	const client = await connectAdminClient()
 	const state = new StateManager()
 	const steam = new SteamClient()
 
@@ -119,8 +107,10 @@ async function main() {
 					const summary = mapReviewSummary(item)
 					if (summary) entries.push({ kind: 'reviews', ...summary })
 				}
-				reviewed += await putSteamReviews(HAPPYVIEW_URL, HAPPYVIEW_API_KEY, entries)
+				reviewed += await putSteamReviews(client, entries)
 			} catch (err) {
+				// HappyView refusing the caller fails every batch; stop the run.
+				if (isAuthFailure(err)) throw err
 				console.error(`[steam-reviews] Review batch starting at ${ids[0]} failed:`, (err as Error).message)
 			}
 		}
@@ -134,11 +124,23 @@ async function main() {
 		let checked: string[] = []
 		let scored = 0
 		const flush = async () => {
-			if (pending.length === 0) return
-			scored += await putSteamReviews(HAPPYVIEW_URL, HAPPYVIEW_API_KEY, pending)
-			for (const id of checked) state.markMetacriticChecked(id)
+			// Apps Steam doesn't know leave nothing to put but still count as checked.
+			if (pending.length === 0 && checked.length === 0) return
+			const batch = pending
+			const batchChecked = checked
+			// Clear first: a failed put drops this batch, and its apps stay due
+			// for the next run, rather than the batch growing and being re-sent
+			// on every following app.
 			pending = []
 			checked = []
+			try {
+				scored += await putSteamReviews(client, batch)
+			} catch (err) {
+				if (isAuthFailure(err)) throw err
+				console.error(`[steam-reviews] Metacritic batch of ${batch.length} failed:`, (err as Error).message)
+				return
+			}
+			for (const id of batchChecked) state.markMetacriticChecked(id)
 		}
 
 		for (const steamId of due) {
@@ -149,10 +151,10 @@ async function main() {
 				}
 				// Unknown or failed apps count as checked, so they don't block the queue.
 				checked.push(steamId)
-				if (pending.length >= PUT_BATCH) await flush()
 			} catch (err) {
 				console.error(`[steam-reviews] Metacritic for Steam ${steamId} failed:`, (err as Error).message)
 			}
+			if (pending.length >= PUT_BATCH) await flush()
 		}
 		await flush()
 		console.log(`[steam-reviews] Upserted ${scored} Metacritic entries`)
