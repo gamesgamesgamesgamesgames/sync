@@ -98,6 +98,11 @@ export async function ensurePlatform(
 	return promise
 }
 
+/** A real IGDB player count: a positive integer. IGDB stores 0 for "not set". */
+function isPlayerCount(value: unknown): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
 /** Normalize \r\n and \r to \n for clean atproto text fields. */
 function normalizeNewlines(text: string): string {
 	return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
@@ -618,13 +623,14 @@ export async function mapGame(
 			if (mm.platform != null) {
 				const platformUri = await ensurePlatform(mm.platform, igdbClient, atproto, state)
 				if (platformUri) {
-					entry.platformURI = platformUri
+					entry.platformUri = platformUri
 				}
 			}
-			if (mm.onlinemax != null) entry.onlineMax = mm.onlinemax
-			if (mm.offlinemax != null) entry.offlineMax = mm.offlinemax
-			if (mm.onlinecoopmax != null) entry.onlineCoopMax = mm.onlinecoopmax
-			if (mm.offlinecoopmax != null) entry.offlineCoopMax = mm.offlinecoopmax
+			// IGDB uses 0 for "not set", so only positive counts are real.
+			if (isPlayerCount(mm.onlinemax)) entry.onlineMax = mm.onlinemax
+			if (isPlayerCount(mm.offlinemax)) entry.offlineMax = mm.offlinemax
+			if (isPlayerCount(mm.onlinecoopmax)) entry.onlineCoopMax = mm.onlinecoopmax
+			if (isPlayerCount(mm.offlinecoopmax)) entry.offlineCoopMax = mm.offlinecoopmax
 			if (mm.campaigncoop != null) entry.hasCampaignCoop = mm.campaigncoop
 			if (mm.dropin != null) entry.hasDropIn = mm.dropin
 			if (mm.lancoop != null) entry.hasLanCoop = mm.lancoop
@@ -711,7 +717,7 @@ async function mapReleaseDates(
 		if (typeof platformId === 'number') {
 			const platformUri = await ensurePlatform(platformId, igdbClient, atproto, state)
 			if (platformUri) {
-				release.platformURI = platformUri
+				release.platformUri = platformUri
 			}
 		}
 
