@@ -12,9 +12,15 @@ describe('isAuthFailure', () => {
 		expect(isAuthFailure(new ContributionRequestError('putSteamReviews', 400, '{"error":"unauthorized: only admins can update review data"}'))).toBe(true)
 	})
 
+	it('treats a Lua unauthorized error returned as a 500 script_error as refusing the caller', () => {
+		const body = '{"error":"script_error","errorType":"runtime","line":null,"message":"runtime error: src/lua/execute.rs:497:64: unauthorized: only admins can update review data"}'
+		expect(isAuthFailure(new ContributionRequestError('putSteamReviews', 500, body))).toBe(true)
+	})
+
 	it('leaves other failures to the per-batch handling', () => {
 		expect(isAuthFailure(new ContributionRequestError('putSteamReviews', 400, '{"error":"InvalidRequest"}'))).toBe(false)
 		expect(isAuthFailure(new ContributionRequestError('putSteamReviews', 502, '<!DOCTYPE html>'))).toBe(false)
+		expect(isAuthFailure(new ContributionRequestError('putSteamReviews', 500, '{"error":"script_error","message":"runtime error: attempt to index a nil value"}'))).toBe(false)
 		expect(isAuthFailure(new Error('unauthorized'))).toBe(false)
 	})
 })

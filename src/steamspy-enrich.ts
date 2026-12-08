@@ -16,7 +16,14 @@ async function fetchTopGames(): Promise<SteamSpyGame[]> {
 	if (!response.ok) {
 		throw new Error(`SteamSpy API returned ${response.status}`)
 	}
-	const data = await response.json() as Record<string, SteamSpyGame>
+	// SteamSpy answers some outages with 200 and a plain-text message.
+	const text = await response.text()
+	let data: Record<string, SteamSpyGame>
+	try {
+		data = JSON.parse(text) as Record<string, SteamSpyGame>
+	} catch {
+		throw new Error(`SteamSpy API returned non-JSON: ${text.slice(0, 200)}`)
+	}
 	return Object.values(data)
 }
 
