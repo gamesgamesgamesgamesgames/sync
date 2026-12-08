@@ -124,7 +124,8 @@ async function main() {
 		let checked: string[] = []
 		let scored = 0
 		const flush = async () => {
-			if (pending.length === 0) return
+			// Apps Steam doesn't know leave nothing to put but still count as checked.
+			if (pending.length === 0 && checked.length === 0) return
 			const batch = pending
 			const batchChecked = checked
 			// Clear first: a failed put drops this batch, and its apps stay due
