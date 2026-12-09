@@ -21,7 +21,7 @@ function fakeClient(overrides: Partial<Record<keyof ContributionClient, unknown>
 
 describe('syncGameViaContribution', () => {
 	test('diffs against the stored record, not the hydrated getGame view', async () => {
-		const releases = [{ platformURI: 'at://p', releaseDates: [{ region: 'worldwide', releasedAt: 'TBD' }] }]
+		const releases = [{ platformUri: 'at://p', releaseDates: [{ region: 'worldwide', releasedAt: 'TBD' }] }]
 		const client = fakeClient({
 			// getGame hydrates each release with its platform name.
 			getGameByIgdbId: vi.fn(async () => ({
