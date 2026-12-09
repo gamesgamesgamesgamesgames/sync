@@ -26,7 +26,7 @@ import {
 	mapFranchise,
 	mapGame,
 } from './atproto/mapping.js'
-import { needsAttention, syncEntityType, type SyncEntityConfig, type SyncResult } from './pipeline/sync-entities.js'
+import { needsAttention, syncEntityType, syncWithRetryQueue, type SyncEntityConfig, type SyncResult, type SyncWithRetriesResult } from './pipeline/sync-entities.js'
 import { ContributionClient } from './contributions/client.js'
 import { syncNewCompanies } from './pipeline/sync-companies.js'
 import { syncOrgCredits } from './pipeline/org-credits.js'
@@ -106,8 +106,14 @@ async function main() {
 	const attention: string[] = []
 	const track = (name: string, result: SyncResult) => {
 		if (needsAttention(result)) {
-			attention.push(`${name}: ${result.aborted ?? (result.cursorAlert ? 'cursor is stale' : `${result.systemic} systemic failure(s)`)}`)
+			attention.push(`${name}: ${result.aborted ?? (result.cursorAlert ? 'cursor is stale' : result.systemic > 0 ? `${result.systemic} systemic failure(s)` : `gave up on ${result.givenUp} entit${result.givenUp === 1 ? 'y' : 'ies'} after repeated failures; see failures in state`)}`)
 		}
+	}
+
+	/** Track a pass and, when it ran, its retry-queue pass. */
+	const trackWithRetries = (name: string, { result, retry }: SyncWithRetriesResult) => {
+		track(name, result)
+		if (retry) track(`${name} retry queue`, retry)
 	}
 
 	// Game media goes to the contributor's repo (for the contribution record)
@@ -157,7 +163,7 @@ async function main() {
 		collection: 'games.gamesgamesgamesgames.platform',
 		mapRecord: async (item) => mapPlatform(item, igdb, atproto, state),
 	}
-	if (passes.has('platform')) track('platform', await syncEntityType(platformConfig, igdb, atproto, state))
+	if (passes.has('platform')) trackWithRetries('platform', await syncWithRetryQueue(platformConfig, igdb, atproto, state))
 
 	// // 3. Engines
 	// const engineConfig: SyncEntityConfig<IGDBGameEngine> = {
@@ -243,7 +249,7 @@ async function main() {
 			return record
 		},
 	}
-	if (passes.has('game')) track('game', await syncEntityType(gameConfig, igdb, atproto, state))
+	if (passes.has('game')) trackWithRetries('game', await syncWithRetryQueue(gameConfig, igdb, atproto, state))
 
 	// New games held for an unmapped game_type whose type maps now. The
 	// cursor has moved past them, so they're fetched by id.
@@ -260,9 +266,10 @@ async function main() {
 		igdbFields: 'fields name, slug, games, url, updated_at;',
 		collection: 'games.gamesgamesgamesgames.collection',
 		getStateKey: (item) => `c_${item.id}`,
+		retryIdOf: (key) => (/^c_\d+$/.test(key) ? Number(key.slice(2)) : undefined),
 		mapRecord: async (item) => mapCollection(item, state),
 	}
-	if (passes.has('collection')) track('collection', await syncEntityType(collectionConfig, igdb, atproto, state))
+	if (passes.has('collection')) trackWithRetries('collection', await syncWithRetryQueue(collectionConfig, igdb, atproto, state))
 
 	// 6. Franchises (IGDB franchises → type: "franchise")
 	const franchiseConfig: SyncEntityConfig<IGDBFranchise> = {
@@ -271,9 +278,10 @@ async function main() {
 		igdbFields: 'fields name, slug, games, url, updated_at;',
 		collection: 'games.gamesgamesgamesgames.collection',
 		getStateKey: (item) => `f_${item.id}`,
+		retryIdOf: (key) => (/^f_\d+$/.test(key) ? Number(key.slice(2)) : undefined),
 		mapRecord: async (item) => mapFranchise(item, state),
 	}
-	if (passes.has('franchise')) track('franchise', await syncEntityType(franchiseConfig, igdb, atproto, state))
+	if (passes.has('franchise')) trackWithRetries('franchise', await syncWithRetryQueue(franchiseConfig, igdb, atproto, state))
 
 	// 7. Sync new companies — create org profiles for any companies
 	//    encountered in game updates that don't have profiles yet.

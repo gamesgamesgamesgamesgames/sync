@@ -37,6 +37,18 @@ export type EntityType =
 	| 'org'
 	| 'orgCredit'
 
+/** An entity in the retry queue (a row of failure_streaks). */
+export interface RetryQueueEntry {
+	/** The entity's state key: the IGDB id, or a prefixed one such as `f_12`. */
+	key: string
+	/** Consecutive runs it has failed in. */
+	runs: number
+	lastRunAt: number
+	lastError: string | null
+	/** The FailureKind that queued it; null for entries queued before the column existed. */
+	errorClass: string | null
+}
+
 export interface BlobCacheEntry {
 	ref: { $link: string }
 	mimeType: string
@@ -108,9 +120,10 @@ export class StateManager {
 				PRIMARY KEY (type, igdb_id)
 			);
 
-			-- Consecutive runs in which an entity failed in a way a rerun might
-			-- fix. After enough of them the entity moves to failures and stops
-			-- holding the sync cursor back.
+			-- The retry queue: entities that failed in a way a rerun might fix,
+			-- with the consecutive runs they failed in. The cursor moves past
+			-- them; the end of each run retries them by id. After enough failed
+			-- runs an entity moves to failures and the run alerts.
 			CREATE TABLE IF NOT EXISTS failure_streaks (
 				type TEXT NOT NULL,
 				igdb_id TEXT NOT NULL,
@@ -209,6 +222,12 @@ export class StateManager {
 		}
 		if (!contributorColumns.some((c) => c.name === 'referenced')) {
 			this.db.exec('ALTER TABLE blob_contributor ADD COLUMN referenced INTEGER NOT NULL DEFAULT 0')
+		}
+
+		// The retry queue records which kind of failure queued each entity.
+		const streakColumns = this.db.prepare('PRAGMA table_info(failure_streaks)').all() as Array<{ name: string }>
+		if (!streakColumns.some((c) => c.name === 'error_class')) {
+			this.db.exec('ALTER TABLE failure_streaks ADD COLUMN error_class TEXT')
 		}
 
 		console.log(`[state] Opened ${STATE_FILE} (phase: "${this.getCurrentPhase()}")`)
@@ -341,16 +360,26 @@ export class StateManager {
 	 * Count a failed run for an entity and return how many consecutive runs it
 	 * has now failed in. Several failures within one run (`runAt`) count once.
 	 */
-	recordFailedRun(type: EntityType, igdbId: number | string, runAt: number, error: string): number {
+	recordFailedRun(type: EntityType, igdbId: number | string, runAt: number, error: string, errorClass?: string): number {
 		const id = String(igdbId)
 		const row = this.db
 			.prepare('SELECT runs, last_run_at FROM failure_streaks WHERE type = ? AND igdb_id = ?')
 			.get(type, id) as { runs: number; last_run_at: number } | undefined
 		const runs = !row ? 1 : row.last_run_at === runAt ? row.runs : row.runs + 1
 		this.db
-			.prepare('INSERT OR REPLACE INTO failure_streaks (type, igdb_id, runs, last_run_at, last_error) VALUES (?, ?, ?, ?, ?)')
-			.run(type, id, runs, runAt, error.slice(0, 500))
+			.prepare('INSERT OR REPLACE INTO failure_streaks (type, igdb_id, runs, last_run_at, last_error, error_class) VALUES (?, ?, ?, ?, ?, ?)')
+			.run(type, id, runs, runAt, error.slice(0, 500), errorClass ?? null)
 		return runs
+	}
+
+	/**
+	 * Note that a queued entity was tried in this run (`runAt`) and failed in a
+	 * way that isn't its fault, without counting a failed run against it.
+	 */
+	touchRetry(type: EntityType, igdbId: number | string, runAt: number, error: string, errorClass: string): void {
+		this.db
+			.prepare('UPDATE failure_streaks SET last_run_at = ?, last_error = ?, error_class = ? WHERE type = ? AND igdb_id = ?')
+			.run(runAt, error.slice(0, 500), errorClass, type, String(igdbId))
 	}
 
 	/** Forget an entity's failure streak after it succeeds. */
@@ -366,6 +395,17 @@ export class StateManager {
 			.prepare('SELECT runs FROM failure_streaks WHERE type = ? AND igdb_id = ?')
 			.get(type, String(igdbId)) as { runs: number } | undefined
 		return row?.runs ?? 0
+	}
+
+	/**
+	 * The retry queue for one entity type: entities with a failure streak whose
+	 * last failed run was before `before` (a unix time), oldest key first.
+	 */
+	getRetryQueue(type: EntityType, before = Number.MAX_SAFE_INTEGER): RetryQueueEntry[] {
+		const rows = this.db
+			.prepare('SELECT igdb_id, runs, last_run_at, last_error, error_class FROM failure_streaks WHERE type = ? AND last_run_at < ? ORDER BY igdb_id')
+			.all(type, before) as Array<{ igdb_id: string; runs: number; last_run_at: number; last_error: string | null; error_class: string | null }>
+		return rows.map((r) => ({ key: r.igdb_id, runs: r.runs, lastRunAt: r.last_run_at, lastError: r.last_error, errorClass: r.error_class }))
 	}
 
 	/** Whether the catalogue repo is known to hold this image's blob at this CID. */

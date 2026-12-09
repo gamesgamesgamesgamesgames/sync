@@ -40,6 +40,18 @@ export interface SyncEntityConfig<T extends { id: number }> {
 	 * to `failures`, as in a nightly run. startOffset is ignored.
 	 */
 	igdbIds?: number[]
+	/**
+	 * With igdbIds: this is the end-of-run pass over the retry queue. Unlike
+	 * a one-off targeted run, its failures are charged to their entities'
+	 * streaks (once per run), so an entity that keeps failing is given up.
+	 */
+	retryQueued?: boolean
+	/**
+	 * The IGDB id behind a state key, for retrying it by id; undefined when the
+	 * key belongs to another config sharing this entity type (collections and
+	 * franchises both use `collection`). Default: the key itself, if numeric.
+	 */
+	retryIdOf?: (key: string) => number | undefined
 	/** Return the slug for this item, if any. When set, the slug is written via HappyView's putGame XRPC. */
 	getSlug?: (item: T) => string | undefined
 	/** HappyView base URL for XRPC calls (e.g. slug writes via putGame). Required when getSlug is set. */
@@ -58,7 +70,7 @@ export interface SyncEntityConfig<T extends { id: number }> {
 	onContributorBlobsReferenced?: SyncGameOptions['onContributorBlobsReferenced']
 	/** Told how each entity's contribution went (created, skipped or held). */
 	onContributionResult?: (key: string, action: ContributionSyncResult['action']) => void
-	/** Consecutive failed runs before an entity stops holding the cursor (default SYNC_MAX_FAILED_RUNS or 3). */
+	/** Consecutive failed runs before a queued entity is given up and moved to `failures` (default SYNC_MAX_FAILED_RUNS or 3). */
 	maxFailedRuns?: number
 	/** Warn when the cursor is older than this many hours (default SYNC_CURSOR_ALERT_HOURS or 72). */
 	cursorAlertHours?: number
@@ -77,8 +89,10 @@ export interface SyncResult {
 	updated: number
 	skipped: number
 	failed: number
-	/** Failures holding the cursor back this run. */
+	/** Failures a rerun might fix: queued for retry, or holding the cursor in a systemic run. */
 	retryable: number
+	/** Entities this run charged to the retry queue (and didn't give up). */
+	queued: number
 	/** Entities moved to `failures` this run after too many failed runs. */
 	givenUp: number
 	/** Whether the incremental-sync cursor moved forward. */
@@ -93,24 +107,27 @@ export interface SyncResult {
 
 /** True when a run needs a human: exit non-zero so systemd OnFailure alerts. */
 export function needsAttention(result: SyncResult): boolean {
-	return result.cursorAlert || result.systemic > 0 || !!result.aborted
+	return result.cursorAlert || result.systemic > 0 || result.givenUp > 0 || !!result.aborted
 }
 
 /**
- * How a failed entity affects the incremental-sync cursor.
+ * What kind of failure an entity had. Retryable failures (`systemic` and
+ * `entity`) go to the retry queue and the cursor moves on, unless the run as
+ * a whole looks systemic; see syncEntityType.
  *
  * - `permanent`: HappyView refused the request itself (a 4xx other than
- *   auth, timeout or rate limit). Recorded in `failures`; the cursor moves on.
+ *   auth, timeout or rate limit). Recorded in `failures`, never retried.
  * - `systemic`: auth, rate limits, gateway errors (502/503/504), network
- *   errors and timeouts, including those reading a game's stored record. They hit every entity alike, so they always hold the cursor and
- *   never count against one entity.
+ *   errors and timeouts, including those reading a game's stored record.
+ *   When enough of a run's failures are like this (the breaker limits
+ *   below), it's an outage: the cursor holds and no entity is charged. A
+ *   few of them are queued like any other retryable failure.
  * - `entity`: anything else, including a plain 500 (HappyView 2.17.5 answers
  *   every Lua error() with 500, so a script refusing one game looks like
- *   this) and errors from our own code. They hold the cursor for up to
- *   SYNC_MAX_FAILED_RUNS consecutive runs, then the entity moves to
- *   `failures` so one bad game cannot pin the cursor forever. If more than
- *   SYNC_ENTITY_FAILURE_RATIO of a run's entities fail this way, the run as a
- *   whole is treated as systemic (a bad deploy, say) and no streak moves.
+ *   this) and errors from our own code. Queued; after SYNC_MAX_FAILED_RUNS
+ *   consecutive failed runs the entity moves to `failures` and the run
+ *   alerts. If the circuit breaker trips on them (a bad deploy, say), the
+ *   cursor holds and no new streak starts.
  */
 export type FailureKind = 'permanent' | 'systemic' | 'entity'
 
@@ -150,6 +167,13 @@ export function classifyFailure(err: unknown): FailureKind {
 /** Kept for callers that only need the yes/no answer. */
 export function isPermanentFailure(err: unknown): boolean {
 	return classifyFailure(err) === 'permanent'
+}
+
+/** A retryable failure of one entity, waiting to be charged to the retry queue. */
+interface QueuedFailure {
+	key: string
+	message: string
+	kind: FailureKind
 }
 
 /** A mapRecord failure, carrying the key of the entity it was mapping. */
@@ -313,12 +337,17 @@ export async function syncEntityType<T extends { id: number }>(
 		console.log(`[sync] ${entityType}: full scan (no previous sync timestamp)`)
 	}
 
-	const result: SyncResult = { created: 0, updated: 0, skipped: 0, failed: 0, retryable: 0, givenUp: 0, cursorAdvanced: false, systemic: 0, cursorAlert: false }
+	const result: SyncResult = { created: 0, updated: 0, skipped: 0, failed: 0, retryable: 0, queued: 0, givenUp: 0, cursorAdvanced: false, systemic: 0, cursorAlert: false }
 	const maxFailedRuns = config.maxFailedRuns ?? envNumber('SYNC_MAX_FAILED_RUNS', 3)
 	const cursorAlertHours = config.cursorAlertHours ?? envNumber('SYNC_CURSOR_ALERT_HOURS', 72)
 	const entityFailureRatio = config.entityFailureRatio ?? envNumber('SYNC_ENTITY_FAILURE_RATIO', 0.2)
-	const entityFailures: Array<{ key: string; message: string }> = []
+	const entityFailures: QueuedFailure[] = []
+	const systemicFailures: QueuedFailure[] = []
+	// Retryable failures with no entity key to queue them under.
+	let unkeyedFailures = 0
 	const retryKeys: string[] = []
+	/** An entity succeeded (or was skipped as unchanged): it leaves the retry queue. */
+	const succeeded = (key: string) => state.clearFailureStreak(entityType, key)
 	const breakerMinFailures = config.breakerMinFailures ?? envNumber('SYNC_BREAKER_MIN_FAILURES', 5)
 	const breakerSameError = config.breakerSameError ?? envNumber('SYNC_BREAKER_SAME_ERROR', 10)
 	const maxBreakerTrips = config.maxBreakerTrips ?? envNumber('SYNC_BREAKER_MAX_TRIPS', 3)
@@ -338,9 +367,9 @@ export async function syncEntityType<T extends { id: number }>(
 	}
 
 	/**
-	 * Record a failure. Every non-permanent failure holds the cursor for now.
-	 * Per-entity failures are only charged to their entity's streak at the end
-	 * of the run, once the circuit breaker has had its say.
+	 * Record a failure. Retryable failures are charged to their entity's
+	 * streak (the retry queue) only at the end of the run, once the circuit
+	 * breakers have decided whether the run as a whole was systemic.
 	 */
 	const recordFailure = (key: string | undefined, err: unknown) => {
 		result.failed++
@@ -355,11 +384,14 @@ export async function syncEntityType<T extends { id: number }>(
 			return
 		}
 		result.retryable++
-		if (key) retryKeys.push(key)
-		if (kind === 'systemic') {
-			result.systemic++
-		} else if (key) {
-			entityFailures.push({ key, message: (err as Error)?.message ?? String(err) })
+		if (key) {
+			retryKeys.push(key)
+			const failure = { key, message: (err as Error)?.message ?? String(err), kind }
+			if (kind === 'systemic') systemicFailures.push(failure)
+			else entityFailures.push(failure)
+		} else {
+			// Nothing to queue it under, so only holding the cursor keeps it.
+			unkeyedFailures++
 		}
 		if (isAuthRefusal(err)) {
 			throw new StopRun(`createContribution refused the sync account (${(err as ContributionRequestError).status}); stopping instead of failing every game the same way`)
@@ -433,7 +465,7 @@ export async function syncEntityType<T extends { id: number }>(
 							onContributorBlobsReferenced: config.onContributorBlobsReferenced,
 						})
 
-						state.clearFailureStreak(entityType, key)
+						succeeded(key)
 						config.onContributionResult?.(key, syncResult.action)
 						if (syncResult.action === 'created') {
 							console.log(`  [contributions] ${syncResult.contributionType}: ${name} (${syncResult.uri})`)
@@ -458,6 +490,7 @@ export async function syncEntityType<T extends { id: number }>(
 					const rkey = existingUri.split('/').pop()!
 					const existing = await atproto.getRecord(collection, rkey)
 					if (existing && recordsEqual(existing, record, collection)) {
+						succeeded(key)
 						result.skipped++
 						continue
 					}
@@ -488,7 +521,7 @@ export async function syncEntityType<T extends { id: number }>(
 						const res = results[j]
 						if (res) {
 							state.setEntity(entityType, entry.key, res.uri)
-							state.clearFailureStreak(entityType, entry.key)
+							succeeded(entry.key)
 							console.log(`  [sync] Updated: ${entry.name} (${res.uri})`)
 							const steamId = (entry.record.externalIds as Record<string, unknown> | undefined)?.steam as string | undefined
 							if (steamId) {
@@ -510,7 +543,7 @@ export async function syncEntityType<T extends { id: number }>(
 						try {
 							const { uri } = await atproto.putRecord(collection, entry.rkey, entry.record)
 							state.setEntity(entityType, entry.key, uri)
-							state.clearFailureStreak(entityType, entry.key)
+							succeeded(entry.key)
 							result.updated++
 							console.log(`  [sync] Updated: ${entry.name} (${uri})`)
 							const steamId = (entry.record.externalIds as Record<string, unknown> | undefined)?.steam as string | undefined
@@ -540,6 +573,10 @@ export async function syncEntityType<T extends { id: number }>(
 					await flushBatch(chunk, atproto, state)
 				}
 				result.created += createBatch.length
+				// flushBatch sends a create it can't make to `failures` itself.
+				for (const entry of createBatch) {
+					if (state.getEntity(entityType, entry.id)) succeeded(String(entry.id))
+				}
 
 				// Populate steam_map for newly created games
 				for (const entry of createBatch) {
@@ -577,14 +614,14 @@ export async function syncEntityType<T extends { id: number }>(
 		console.error(`[sync] [ALERT] ${entityType}: ${err.message}`)
 	}
 
-	// Circuit breaker: when a large share of the run failed per-entity, the
+	// Circuit breakers. When a large share of the run failed per-entity, the
 	// cause is almost certainly not the entities (a bad HappyView deploy, say).
-	// Count the run as systemic and leave every streak alone.
-	const tripped = breakerTrips(entityFailures.map((f) => f.message), writeAttempts, {
-		ratio: entityFailureRatio,
-		minFailures: breakerMinFailures,
-		sameError: breakerSameError,
-	})
+	// The same limits over systemic-class failures (timeouts, gateway errors,
+	// rate limits) tell a few unlucky requests, which are queued like any
+	// other failure, from an outage of the whole path, which holds the cursor.
+	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError }
+	const tripped = breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
+	const outage = breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
 	// Consecutive tripped runs, and when the first of them ran. A cluster of
 	// games failing the same way can trip the breaker every night (re-scanned
 	// games with existing contributions skip before writing, so write attempts
@@ -592,60 +629,168 @@ export async function syncEntityType<T extends { id: number }>(
 	const tripsKey = `breaker_trips_${entityType}`
 	const previousTrips = state.getMetaNumber(tripsKey) ?? 0
 
-	const charge = (failures: typeof entityFailures) => {
-		for (const { key, message } of failures) {
-			const runs = state.recordFailedRun(entityType, key, syncStartedAt, message)
+	/** Charge one failed run to each entity's streak: it joins (or stays in) the retry queue, or is given up. */
+	const charge = (failures: QueuedFailure[]) => {
+		for (const { key, message, kind } of failures) {
+			const runs = state.recordFailedRun(entityType, key, syncStartedAt, message, kind)
 			if (runs >= maxFailedRuns) {
-				console.warn(`  [!] ${entityType} ${key} has failed ${runs} runs in a row; moving it to failures so it stops holding the cursor`)
+				console.error(`  [!] [ALERT] ${entityType} ${key} has failed ${runs} runs in a row; giving up on it and moving it to failures. Last error: ${message.slice(0, 300)}`)
 				state.addFailure(entityType, key)
 				state.clearFailureStreak(entityType, key)
 				result.givenUp++
 				result.retryable--
+			} else {
+				result.queued++
 			}
 		}
 	}
 
-	if (targeted) {
+	if (targeted && config.retryQueued) {
+		// The retry pass charges per-entity failures without consulting the
+		// breaker: its ids are all past failures, so the ratios would trip on
+		// almost any of them and nothing would ever be given up. Outage-class
+		// failures (5xx, 429, timeouts, network) are never charged here: if the
+		// PDS or IGDB goes down during the retry pass, the whole queue would
+		// otherwise burn an attempt for something that isn't its fault. They
+		// stay queued, marked as tried this run, and an outage alerts.
+		if (result.aborted) {
+			result.systemic += systemicFailures.length
+		} else {
+			charge(entityFailures)
+			for (const { key, message, kind } of systemicFailures) {
+				state.touchRetry(entityType, key, syncStartedAt, message, kind)
+				result.queued++
+			}
+			if (outage) {
+				result.systemic++
+				console.error(`[sync] [ALERT] ${entityType}: the retry pass looks like an outage; no queued entity was charged for it: ${outage}`)
+			}
+			if (result.queued > 0) console.warn(`[sync] ${entityType}: ${result.queued} still failing; they stay queued for the next run`)
+		}
+	} else if (targeted) {
 		// A one-off run's failures say nothing about the nightly run, so the
 		// breaker count is left alone and no failed run is charged to a streak.
-		if (tripped) {
+		if (tripped || outage) {
 			result.systemic++
-			console.error(`[sync] [ALERT] ${entityType}: ${tripped}`)
+			console.error(`[sync] [ALERT] ${entityType}: ${tripped ?? outage}`)
 		}
-	} else if (tripped) {
-		result.systemic++
-		const trips = previousTrips + 1
-		state.setMeta(tripsKey, String(trips))
-
-		if (trips > maxBreakerTrips) {
-			console.error(`[sync] [ALERT] [BREAKER STUCK] ${entityType}: the breaker has tripped ${trips} runs in a row (limit ${maxBreakerTrips}); ${tripped}. Charging failures to their games again so the cursor can move. Look at these failures now.`)
-			if (!result.aborted) charge(entityFailures)
-		} else {
-			console.error(`[sync] [ALERT] ${entityType}: ${tripped}; treating the run as systemic (trip ${trips} of ${maxBreakerTrips})`)
-			// Only failures that began with the trip are exempt. A game that was
-			// already failing before it keeps its streak moving. Exempt games get
-			// no streak during tripped runs, so "has a streak" is the same as
-			// "started failing before the first trip".
-			const alreadyFailing = entityFailures.filter((f) => state.getFailureStreak(entityType, f.key) > 0)
-			if (!result.aborted) charge(alreadyFailing)
-		}
-	} else {
-		state.setMeta(tripsKey, '0')
-		if (!result.aborted) charge(entityFailures)
-	}
-
-	// Moving the cursor past a failure drops that entity until IGDB touches it
-	// again, so only move it when nothing failed in a way a rerun could fix.
-	if (targeted) {
+		result.systemic += systemicFailures.length
 		if (result.retryable > 0) {
 			console.warn(`[sync] ${entityType}: ${result.retryable} retryable failure(s); rerun these ids: ${retryKeys.join(',')}`)
 		}
-	} else if (result.retryable === 0 && !result.aborted) {
-		state.setLastSyncAt(entityType, syncStartedAt)
-		result.cursorAdvanced = true
 	} else {
-		console.warn(`[sync] ${entityType}: ${result.retryable} retryable failure(s); keeping the cursor at ${lastSyncAt ? new Date(lastSyncAt * 1000).toISOString() : 'none'} so the next run retries them`)
+		let breakerHolds = false
+		if (tripped) {
+			result.systemic++
+			const trips = previousTrips + 1
+			state.setMeta(tripsKey, String(trips))
+
+			if (trips > maxBreakerTrips) {
+				console.error(`[sync] [ALERT] [BREAKER STUCK] ${entityType}: the breaker has tripped ${trips} runs in a row (limit ${maxBreakerTrips}); ${tripped}. Charging failures to their games again so the cursor can move. Look at these failures now.`)
+				if (!result.aborted) charge(entityFailures)
+			} else {
+				console.error(`[sync] [ALERT] ${entityType}: ${tripped}; treating the run as systemic (trip ${trips} of ${maxBreakerTrips})`)
+				breakerHolds = true
+				// Only failures that began with the trip are exempt. A game that was
+				// already failing before it keeps its streak moving. Exempt games get
+				// no streak during tripped runs, so "has a streak" is the same as
+				// "started failing before the first trip".
+				const alreadyFailing = entityFailures.filter((f) => state.getFailureStreak(entityType, f.key) > 0)
+				if (!result.aborted) charge(alreadyFailing)
+			}
+		} else {
+			state.setMeta(tripsKey, '0')
+			if (!result.aborted) charge(entityFailures)
+		}
+		if (outage) {
+			result.systemic++
+			console.error(`[sync] [ALERT] ${entityType}: looks like an outage, not individual failures: ${outage}`)
+		}
+
+		// A systemic run (an abort, a breaker holding, an outage) keeps the
+		// cursor, so the next run walks the same changes again. Otherwise every
+		// retryable failure is in the retry queue and the cursor moves on; the
+		// end of the next run retries them by id. A failure with no key can't
+		// be queued, so it holds the cursor too.
+		const holdCursor = !!result.aborted || breakerHolds || !!outage || unkeyedFailures > 0
+		if (holdCursor) {
+			result.systemic += systemicFailures.length
+			console.warn(`[sync] ${entityType}: ${result.retryable} retryable failure(s) in a systemic run; keeping the cursor at ${lastSyncAt ? new Date(lastSyncAt * 1000).toISOString() : 'none'} so the next run walks them again`)
+		} else {
+			charge(systemicFailures)
+			state.setLastSyncAt(entityType, syncStartedAt)
+			result.cursorAdvanced = true
+			if (result.queued > 0) {
+				console.warn(`[sync] ${entityType}: ${result.queued} failure(s) queued for retry; the cursor moves on`)
+			}
+		}
 	}
-	console.log(`[sync] ${entityType}: done (created=${result.created}, updated=${result.updated}, skipped=${result.skipped}, failed=${result.failed}, retryable=${result.retryable}, givenUp=${result.givenUp}, systemic=${result.systemic}${result.aborted ? ', aborted' : ''})`)
+	console.log(`[sync] ${entityType}: done (created=${result.created}, updated=${result.updated}, skipped=${result.skipped}, failed=${result.failed}, retryable=${result.retryable}, queued=${result.queued}, givenUp=${result.givenUp}, systemic=${result.systemic}${result.aborted ? ', aborted' : ''})`)
 	return result
+}
+
+/** The IGDB id behind a state key, when the key is a bare number. */
+function numericKey(key: string): number | undefined {
+	return /^\d+$/.test(key) ? Number(key) : undefined
+}
+
+/**
+ * IGDB ids in this config's retry queue whose last failed run was before
+ * `before`: entities an earlier run queued, not ones this run just failed.
+ */
+export function queuedRetryIds(
+	state: Pick<StateManager, 'getRetryQueue'>,
+	config: Pick<SyncEntityConfig<{ id: number }>, 'entityType' | 'retryIdOf'>,
+	before: number,
+): number[] {
+	const idOf = config.retryIdOf ?? numericKey
+	const ids: number[] = []
+	for (const entry of state.getRetryQueue(config.entityType, before)) {
+		const id = idOf(entry.key)
+		if (id !== undefined) ids.push(id)
+	}
+	return ids
+}
+
+export interface SyncWithRetriesResult {
+	/** The incremental (or targeted) pass. */
+	result: SyncResult
+	/** The retry-queue pass, when one ran. */
+	retry?: SyncResult
+}
+
+/**
+ * A nightly pass, then the retry queue: entities earlier runs queued are
+ * synced again by id. An entity that succeeds in either pass leaves the
+ * queue; one that fails again is charged another run. The queue is left
+ * alone when the pass kept its cursor (a systemic run walks the same changes
+ * again next time) and for targeted runs.
+ */
+export async function syncWithRetryQueue<T extends { id: number }>(
+	config: SyncEntityConfig<T>,
+	igdb: IGDBClient,
+	atproto: AtprotoClient,
+	state: StateManager,
+): Promise<SyncWithRetriesResult> {
+	const startedAt = Math.floor(Date.now() / 1000)
+	const result = await syncEntityType(config, igdb, atproto, state)
+	if (config.igdbIds || !result.cursorAdvanced) return { result }
+
+	const ids = queuedRetryIds(state, config as SyncEntityConfig<{ id: number }>, startedAt)
+	if (ids.length === 0) return { result }
+	console.log(`[sync] ${config.entityType}: retrying ${ids.length} queued entit${ids.length === 1 ? 'y' : 'ies'} from earlier runs`)
+	const retry = await syncEntityType({ ...config, igdbIds: ids, retryQueued: true }, igdb, atproto, state)
+
+	// A clean retry pass either cleared each entity (success) or charged it
+	// (a newer last failed run). One still untouched wasn't returned by IGDB,
+	// most likely deleted there, and would otherwise be asked for every night.
+	if (retry.systemic === 0 && !retry.aborted) {
+		const idOf = config.retryIdOf ?? numericKey
+		const gone = state.getRetryQueue(config.entityType, startedAt).filter((e) => idOf(e.key) !== undefined)
+		for (const entry of gone) state.clearFailureStreak(config.entityType, entry.key)
+		if (gone.length > 0) {
+			console.warn(`[sync] ${config.entityType}: IGDB returned nothing for ${gone.length} queued id(s); dropped them from the retry queue: ${gone.map((e) => e.key).join(',')}`)
+		}
+	}
+	return { result, retry }
 }
