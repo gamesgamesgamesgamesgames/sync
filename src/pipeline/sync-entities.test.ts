@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import Database from 'better-sqlite3'
 import { StateManager } from '../state.js'
 import { ContributionRequestError, RecordReadError, type ContributionClient } from '../contributions/client.js'
 import { RecordUnreadableError } from '../contributions/handler.js'
 import { PdsResolutionError } from '../atproto/pds-resolver.js'
 import type { IGDBClient } from '../igdb/client.js'
 import type { AtprotoClient } from '../atproto/client.js'
-import { IGDB_IDS_PAGE_SIZE, breakerTrips, classifyFailure, errorShape, igdbIdWhereClauses, isPermanentFailure, needsAttention, syncEntityType } from './sync-entities.js'
+import { IGDB_IDS_PAGE_SIZE, breakerTrips, classifyFailure, errorShape, igdbIdWhereClauses, isPermanentFailure, needsAttention, queuedRetryIds, syncEntityType, syncWithRetryQueue, type SyncEntityConfig } from './sync-entities.js'
 
 const PREVIOUS_CURSOR = 1_781_308_800 // 2026-06-13
 
@@ -69,18 +70,22 @@ describe('syncEntityType cursor', () => {
 		return { uri: 'at://x/c/1' }
 	})
 
-	test('a game that keeps failing with a 500 stops holding the cursor after 3 runs', async () => {
+	test('a game that keeps failing with a 500 is queued while the cursor moves on, then given up with an alert after 3 runs', async () => {
 		const lua500 = () => new ContributionRequestError('createContribution', 500, 'script error')
 		for (let run_ = 1; run_ <= 2; run_++) {
 			vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + run_ * 86400) * 1000)
 			const r = await run(failGame(2, lua500))
-			expect(r.cursorAdvanced).toBe(false)
+			expect(r.cursorAdvanced).toBe(true)
+			expect(r.queued).toBe(1)
+			expect(needsAttention(r)).toBe(false)
 			expect(state.getFailureStreak('game', '2')).toBe(run_)
 		}
 		vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + 3 * 86400) * 1000)
 		const third = await run(failGame(2, lua500))
 		expect(third.givenUp).toBe(1)
+		expect(third.queued).toBe(0)
 		expect(third.cursorAdvanced).toBe(true)
+		expect(needsAttention(third)).toBe(true)
 		expect(state.getFailures('game')).toEqual(['2'])
 		expect(state.getFailureStreak('game', '2')).toBe(0)
 	})
@@ -107,7 +112,7 @@ describe('syncEntityType cursor', () => {
 		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
 	})
 
-	test('a mapRecord rejection holds the cursor and counts against that game', async () => {
+	test('a mapRecord rejection is queued against that game and the cursor moves on', async () => {
 		const r = await run(ok(), undefined, {
 			mapRecord: async (item: { id: number }) => {
 				if (item.id === 2) throw new Error('IGDB image download exploded')
@@ -115,11 +120,12 @@ describe('syncEntityType cursor', () => {
 			},
 		})
 		expect(r.failed).toBe(1)
-		expect(r.cursorAdvanced).toBe(false)
+		expect(r.cursorAdvanced).toBe(true)
 		expect(state.getFailureStreak('game', '2')).toBe(1)
+		expect(state.getRetryQueue('game').map((e) => [e.key, e.errorClass])).toEqual([['2', 'entity']])
 	})
 
-	test('a failed direct put holds the cursor', async () => {
+	test('a failed direct put is queued and the cursor moves on', async () => {
 		state.setEntity('platform', '7', 'at://did:web:x/games.gamesgamesgamesgames.platform/p7')
 		state.setLastSyncAt('platform', PREVIOUS_CURSOR)
 		const atproto = {
@@ -135,8 +141,9 @@ describe('syncEntityType cursor', () => {
 			mapRecord: async () => ({ name: 'New' }),
 		}, fakeIgdb([7]), atproto, state)
 		expect(r.failed).toBe(1)
-		expect(r.cursorAdvanced).toBe(false)
-		expect(state.getLastSyncAt('platform')).toBe(PREVIOUS_CURSOR)
+		expect(r.cursorAdvanced).toBe(true)
+		expect(state.getLastSyncAt('platform')).toBeGreaterThan(PREVIOUS_CURSOR)
+		expect(state.getRetryQueue('platform').map((e) => e.key)).toEqual(['7'])
 	})
 
 	const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1)
@@ -268,13 +275,13 @@ describe('syncEntityType cursor', () => {
 		} as unknown as ContributionClient
 	}
 
-	test('one unreadable game among many is charged, and after 3 runs the cursor moves past it', async () => {
+	test('one unreadable game among many is queued, and given up after 3 runs', async () => {
 		const client = readClient((id) => id === 7)
 		for (let n = 1; n <= 2; n++) {
 			day(n)
 			const r = await run(client, range(50))
 			expect(r.systemic).toBe(0)
-			expect(r.cursorAdvanced).toBe(false)
+			expect(r.cursorAdvanced).toBe(true)
 			expect(state.getFailureStreak('game', '7')).toBe(n)
 		}
 		day(3)
@@ -326,16 +333,29 @@ describe('syncEntityType cursor', () => {
 		expect(state.getFailureStreak('game', '1')).toBe(0)
 	})
 
-	test('a 502 from HappyView is systemic and counts against no game', async () => {
+	test('a lone 502 from HappyView is queued as systemic, and the cursor moves on without an alert', async () => {
 		const gateway = () => new ContributionRequestError('getGame', 502, 'Bad Gateway')
-		for (let run_ = 1; run_ <= 4; run_++) {
-			vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + run_ * 86400) * 1000)
-			const r = await run(failGame(2, gateway))
-			expect(r.systemic).toBe(1)
+		day(1)
+		const r = await run(failGame(2, gateway))
+		expect(r.systemic).toBe(0)
+		expect(r.queued).toBe(1)
+		expect(needsAttention(r)).toBe(false)
+		expect(r.cursorAdvanced).toBe(true)
+		expect(state.getRetryQueue('game').map((e) => [e.key, e.errorClass])).toEqual([['2', 'systemic']])
+	})
+
+	test('502s across the run are an outage: the cursor holds and no game is charged', async () => {
+		const client = writingClient(() => new ContributionRequestError('createContribution', 502, 'Bad Gateway'))
+		for (let n = 1; n <= 4; n++) {
+			day(n)
+			const r = await run(client, range(50))
+			expect(r.systemic).toBeGreaterThan(1)
 			expect(needsAttention(r)).toBe(true)
 			expect(r.cursorAdvanced).toBe(false)
+			expect(r.queued).toBe(0)
 		}
-		expect(state.getFailureStreak('game', '2')).toBe(0)
+		expect(state.getRetryQueue('game')).toEqual([])
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
 	})
 
 	test('the first 401 from createContribution stops the run', async () => {
@@ -384,7 +404,7 @@ describe('syncEntityType cursor', () => {
 		expect(state.getLastSyncAt('game')).toBeGreaterThan(PREVIOUS_CURSOR)
 	})
 
-	test('keeps the cursor when a game fails with a rate limit', async () => {
+	test('queues a game that hit a rate limit and moves the cursor on', async () => {
 		let n = 0
 		const client = contributionClient(async () => {
 			n++
@@ -396,8 +416,10 @@ describe('syncEntityType cursor', () => {
 
 		expect(result.failed).toBe(1)
 		expect(result.retryable).toBe(1)
-		expect(result.cursorAdvanced).toBe(false)
-		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
+		expect(result.queued).toBe(1)
+		expect(result.cursorAdvanced).toBe(true)
+		expect(state.getLastSyncAt('game')).toBeGreaterThan(PREVIOUS_CURSOR)
+		expect(state.getFailureStreak('game', '2')).toBe(1)
 	})
 
 	test('keeps the cursor on an auth failure', async () => {
@@ -643,3 +665,212 @@ describe('syncEntityType with igdbIds', () => {
 		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 86400)
 	})
 })
+
+describe('the retry queue', () => {
+	let dbPath: string
+	let state: StateManager
+
+	beforeEach(() => {
+		dbPath = join(tmpdir(), `sync-test-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`)
+		state = new StateManager(dbPath)
+		state.setLastSyncAt('game', PREVIOUS_CURSOR)
+		vi.spyOn(console, 'log').mockImplementation(() => {})
+		vi.spyOn(console, 'warn').mockImplementation(() => {})
+		vi.spyOn(console, 'error').mockImplementation(() => {})
+	})
+
+	afterEach(() => {
+		vi.restoreAllMocks()
+		state.close()
+		for (const suffix of ['', '-wal', '-shm']) {
+			const file = dbPath + suffix
+			if (existsSync(file)) unlinkSync(file)
+		}
+	})
+
+	const day = (n: number) => vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + n * 86400) * 1000)
+
+	/** IGDB returning `changed` for the incremental query and the named ids for a targeted one; records what was asked. */
+	function igdbWith(changed: number[]) {
+		const asked: number[][] = []
+		const igdb = {
+			async *paginate(_endpoint: string, _fields: string, _offset: number, where: string) {
+				const ids = /^where id = \(([\d,]+)\);$/.exec(where)?.[1]?.split(',').map(Number)
+				if (ids) asked.push(ids)
+				yield { items: (ids ?? changed).map((id) => ({ id })), offset: 0 }
+			},
+		} as unknown as IGDBClient
+		return { igdb, asked }
+	}
+
+	/** createContribution fails with a 500 for the games in `failing` (a live set the test can change). */
+	function clientFailing(failing: Set<number>): ContributionClient {
+		return {
+			getGameByIgdbId: vi.fn(async () => null),
+			getGameRecord: vi.fn(async () => null),
+			getRecord: vi.fn(async () => null),
+			createContribution: vi.fn(async (params: { changes: { name: string } }) => {
+				const id = Number(params.changes.name.split(' ')[1])
+				if (failing.has(id)) throw new ContributionRequestError('createContribution', 500, `script error for game ${id}`)
+				return { uri: `at://x/c/${id}` }
+			}),
+		} as unknown as ContributionClient
+	}
+
+	function config(client: ContributionClient, extra: Partial<SyncEntityConfig<{ id: number }>> = {}): SyncEntityConfig<{ id: number }> {
+		return {
+			entityType: 'game',
+			igdbEndpoint: 'games',
+			igdbFields: 'fields name;',
+			collection: 'games.gamesgamesgamesgames.game',
+			contributionClient: client,
+			mapRecord: async (item) => ({ name: `Game ${item.id}`, applicationType: 'game' }),
+			...extra,
+		}
+	}
+
+	test('a game queued last night is retried by id at the end of the next run, and leaves the queue when it succeeds', async () => {
+		const failing = new Set([2])
+		day(1)
+		const first = await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2, 3]).igdb, {} as AtprotoClient, state)
+		expect(first.result.cursorAdvanced).toBe(true)
+		// Not retried in the run that queued it.
+		expect(first.retry).toBeUndefined()
+		expect(state.getRetryQueue('game').map((e) => e.key)).toEqual(['2'])
+
+		failing.clear()
+		day(2)
+		const { igdb, asked } = igdbWith([4, 5])
+		const second = await syncWithRetryQueue(config(clientFailing(failing)), igdb, {} as AtprotoClient, state)
+		expect(asked).toEqual([[2]])
+		expect(second.retry?.created).toBe(1)
+		expect(state.getRetryQueue('game')).toEqual([])
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2 * 86400)
+	})
+
+	test('a queued game that IGDB changes again and succeeds in the incremental pass leaves the queue, with no retry pass', async () => {
+		const failing = new Set([2])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)
+		failing.clear()
+		day(2)
+		const { igdb, asked } = igdbWith([2, 3])
+		const second = await syncWithRetryQueue(config(clientFailing(failing)), igdb, {} as AtprotoClient, state)
+		expect(second.retry).toBeUndefined()
+		expect(asked).toEqual([])
+		expect(state.getRetryQueue('game')).toEqual([])
+	})
+
+	test('a game failing in the incremental pass is charged once and not retried again in the same run', async () => {
+		const failing = new Set([2])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)
+		day(2)
+		const { igdb, asked } = igdbWith([2])
+		const second = await syncWithRetryQueue(config(clientFailing(failing)), igdb, {} as AtprotoClient, state)
+		expect(second.retry).toBeUndefined()
+		expect(asked).toEqual([])
+		expect(state.getFailureStreak('game', '2')).toBe(2)
+	})
+
+	test('a game that keeps failing its retries is given up after 3 runs, and the run alerts', async () => {
+		const failing = new Set([2])
+		const client = clientFailing(failing)
+		day(1); await syncWithRetryQueue(config(client), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)
+		day(2)
+		const second = await syncWithRetryQueue(config(client), igdbWith([3]).igdb, {} as AtprotoClient, state)
+		expect(second.retry?.queued).toBe(1)
+		expect(needsAttention(second.retry!)).toBe(false)
+		expect(state.getFailureStreak('game', '2')).toBe(2)
+		day(3)
+		const third = await syncWithRetryQueue(config(client), igdbWith([4]).igdb, {} as AtprotoClient, state)
+		expect(third.retry?.givenUp).toBe(1)
+		expect(needsAttention(third.retry!)).toBe(true)
+		expect(state.getFailures('game')).toEqual(['2'])
+		expect(state.getRetryQueue('game')).toEqual([])
+		// Given up: no more retries.
+		day(4)
+		const fourth = await syncWithRetryQueue(config(client), igdbWith([5]).igdb, {} as AtprotoClient, state)
+		expect(fourth.retry).toBeUndefined()
+	})
+
+	test('retries that all fail the same way trip the breaker and charge nothing', async () => {
+		const failing = new Set(range(12))
+		const client = clientFailing(failing)
+		// Twelve distinct-enough games fail on night 1 among many writes, so they're queued.
+		day(1)
+		const first = await syncWithRetryQueue(config(client, { breakerSameError: 100, entityFailureRatio: 0.9 }), igdbWith(range(100)).igdb, {} as AtprotoClient, state)
+		expect(first.result.queued).toBe(12)
+		day(2)
+		const second = await syncWithRetryQueue(config(client), igdbWith([200]).igdb, {} as AtprotoClient, state)
+		expect(second.retry?.systemic).toBe(1)
+		expect(second.retry?.queued).toBe(0)
+		expect(state.getFailureStreak('game', '1')).toBe(1)
+	})
+
+	test('a queued id IGDB no longer returns is dropped from the queue', async () => {
+		const failing = new Set([2, 3])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2, 3]).igdb, {} as AtprotoClient, state)
+		failing.clear()
+		day(2)
+		// IGDB answers the targeted query for 2 and 3 with game 2 only.
+		const igdb = {
+			async *paginate(_e: string, _f: string, _o: number, where: string) {
+				yield { items: (where ? [{ id: 2 }] : [{ id: 9 }]), offset: 0 }
+			},
+		} as unknown as IGDBClient
+		const second = await syncWithRetryQueue(config(clientFailing(failing)), igdb, {} as AtprotoClient, state)
+		expect(second.retry?.created).toBe(1)
+		expect(state.getRetryQueue('game')).toEqual([])
+	})
+
+	test('no retry pass when the incremental pass kept its cursor', async () => {
+		const failing = new Set([2])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)
+		day(2)
+		const outage = {
+			getGameByIgdbId: vi.fn(async () => { throw new ContributionRequestError('getGame', 503, 'Service Unavailable') }),
+		} as unknown as ContributionClient
+		const { igdb, asked } = igdbWith(range(20))
+		const second = await syncWithRetryQueue(config(outage), igdb, {} as AtprotoClient, state)
+		expect(second.result.cursorAdvanced).toBe(false)
+		expect(second.retry).toBeUndefined()
+		expect(asked).toEqual([])
+		expect(state.getFailureStreak('game', '2')).toBe(1)
+	})
+
+	test('a one-off --igdb-ids run clears queued games that succeed but charges none that fail', async () => {
+		const failing = new Set([2, 3])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2, 3]).igdb, {} as AtprotoClient, state)
+		failing.delete(2)
+		day(2)
+		const r = await syncWithRetryQueue(config(clientFailing(failing), { igdbIds: [2, 3] }), igdbWith([]).igdb, {} as AtprotoClient, state)
+		expect(r.retry).toBeUndefined()
+		expect(state.getRetryQueue('game').map((e) => [e.key, e.runs])).toEqual([['3', 1]])
+	})
+
+	test('queuedRetryIds maps keys through retryIdOf and skips other configs\' keys', () => {
+		for (const key of ['c_5', 'f_9', 'c_12']) state.recordFailedRun('collection', key, 100, 'boom', 'entity')
+		const collections = { entityType: 'collection' as const, retryIdOf: (k: string) => (/^c_\d+$/.test(k) ? Number(k.slice(2)) : undefined) }
+		const franchises = { entityType: 'collection' as const, retryIdOf: (k: string) => (/^f_\d+$/.test(k) ? Number(k.slice(2)) : undefined) }
+		expect(queuedRetryIds(state, collections, 200).sort((a, b) => a - b)).toEqual([5, 12])
+		expect(queuedRetryIds(state, franchises, 200)).toEqual([9])
+		// Only entries whose last failed run was before `before`.
+		expect(queuedRetryIds(state, collections, 100)).toEqual([])
+	})
+
+	test('an older state DB gains the error_class column and keeps its streaks', () => {
+		state.close()
+		unlinkSync(dbPath)
+		const raw = new Database(dbPath)
+		raw.exec('CREATE TABLE failure_streaks (type TEXT NOT NULL, igdb_id TEXT NOT NULL, runs INTEGER NOT NULL, last_run_at INTEGER NOT NULL, last_error TEXT, PRIMARY KEY (type, igdb_id))')
+		raw.prepare('INSERT INTO failure_streaks VALUES (?, ?, ?, ?, ?)').run('game', '42', 2, 100, 'old error')
+		raw.close()
+		state = new StateManager(dbPath)
+		expect(state.getRetryQueue('game')).toEqual([{ key: '42', runs: 2, lastRunAt: 100, lastError: 'old error', errorClass: null }])
+		state.recordFailedRun('game', '42', 200, 'new error', 'systemic')
+		expect(state.getRetryQueue('game')[0]).toMatchObject({ runs: 3, errorClass: 'systemic' })
+	})
+})
+
+function range(n: number) {
+	return Array.from({ length: n }, (_, i) => i + 1)
+}
