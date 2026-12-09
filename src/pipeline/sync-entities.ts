@@ -646,14 +646,25 @@ export async function syncEntityType<T extends { id: number }>(
 	}
 
 	if (targeted && config.retryQueued) {
-		// The retry pass charges every failure. Its ids are all past failures,
-		// so the breaker's ratios would trip on almost any of them and nothing
-		// would ever be given up. It only runs right after a pass that moved
-		// its cursor, so the path was healthy a moment ago.
+		// The retry pass charges per-entity failures without consulting the
+		// breaker: its ids are all past failures, so the ratios would trip on
+		// almost any of them and nothing would ever be given up. Outage-class
+		// failures (5xx, 429, timeouts, network) are never charged here: if the
+		// PDS or IGDB goes down during the retry pass, the whole queue would
+		// otherwise burn an attempt for something that isn't its fault. They
+		// stay queued, marked as tried this run, and an outage alerts.
 		if (result.aborted) {
 			result.systemic += systemicFailures.length
 		} else {
-			charge([...entityFailures, ...systemicFailures])
+			charge(entityFailures)
+			for (const { key, message, kind } of systemicFailures) {
+				state.touchRetry(entityType, key, syncStartedAt, message, kind)
+				result.queued++
+			}
+			if (outage) {
+				result.systemic++
+				console.error(`[sync] [ALERT] ${entityType}: the retry pass looks like an outage; no queued entity was charged for it: ${outage}`)
+			}
 			if (result.queued > 0) console.warn(`[sync] ${entityType}: ${result.queued} still failing; they stay queued for the next run`)
 		}
 	} else if (targeted) {

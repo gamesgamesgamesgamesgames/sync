@@ -806,6 +806,49 @@ describe('the retry queue', () => {
 		expect(state.getFailureStreak('game', '1')).toBe(2)
 	})
 
+	test('an outage during the retry pass charges no queued item, however many nights it lasts', async () => {
+		const failing = new Set(range(6))
+		day(1)
+		await syncWithRetryQueue(config(clientFailing(failing), { breakerSameError: 100 }), igdbWith(range(100)).igdb, {} as AtprotoClient, state)
+		expect(state.getRetryQueue('game')).toHaveLength(6)
+		for (let n = 2; n <= 6; n++) {
+			day(n)
+			// The incremental pass (game 200) works; every retry hits a 503.
+			const client = {
+				getGameByIgdbId: vi.fn(async (id: string) => {
+					if (id !== '200') throw new ContributionRequestError('getGame', 503, 'Service Unavailable')
+					return null
+				}),
+				getRecord: vi.fn(async () => null),
+				createContribution: vi.fn(async () => ({ uri: 'at://x/c/1' })),
+			} as unknown as ContributionClient
+			const r = await syncWithRetryQueue(config(client), igdbWith([200]).igdb, {} as AtprotoClient, state)
+			expect(r.retry?.givenUp).toBe(0)
+			expect(r.retry?.systemic).toBe(1)
+			expect(needsAttention(r.retry!)).toBe(true)
+		}
+		expect(state.getFailures('game')).toEqual([])
+		expect(state.getRetryQueue('game').map((e) => [e.runs, e.errorClass])).toEqual(Array(6).fill([1, 'systemic']))
+	})
+
+	test('a lone timeout in the retry pass keeps the item queued without charging it or alerting', async () => {
+		const failing = new Set([2])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)
+		day(2)
+		const client = {
+			getGameByIgdbId: vi.fn(async (id: string) => {
+				if (id === '2') { const e = new Error('timed out'); e.name = 'TimeoutError'; throw e }
+				return null
+			}),
+			getRecord: vi.fn(async () => null),
+			createContribution: vi.fn(async () => ({ uri: 'at://x/c/1' })),
+		} as unknown as ContributionClient
+		const r = await syncWithRetryQueue(config(client), igdbWith([3]).igdb, {} as AtprotoClient, state)
+		expect(r.retry?.queued).toBe(1)
+		expect(needsAttention(r.retry!)).toBe(false)
+		expect(state.getRetryQueue('game').map((e) => [e.key, e.runs, e.errorClass])).toEqual([['2', 1, 'systemic']])
+	})
+
 	test('a retry pass that stops on an auth refusal charges nothing', async () => {
 		const failing = new Set([2])
 		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)

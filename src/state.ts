@@ -372,6 +372,16 @@ export class StateManager {
 		return runs
 	}
 
+	/**
+	 * Note that a queued entity was tried in this run (`runAt`) and failed in a
+	 * way that isn't its fault, without counting a failed run against it.
+	 */
+	touchRetry(type: EntityType, igdbId: number | string, runAt: number, error: string, errorClass: string): void {
+		this.db
+			.prepare('UPDATE failure_streaks SET last_run_at = ?, last_error = ?, error_class = ? WHERE type = ? AND igdb_id = ?')
+			.run(runAt, error.slice(0, 500), errorClass, type, String(igdbId))
+	}
+
 	/** Forget an entity's failure streak after it succeeds. */
 	clearFailureStreak(type: EntityType, igdbId: number | string): void {
 		this.db
