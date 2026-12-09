@@ -645,22 +645,27 @@ export async function syncEntityType<T extends { id: number }>(
 		}
 	}
 
-	if (targeted) {
+	if (targeted && config.retryQueued) {
+		// The retry pass charges every failure. Its ids are all past failures,
+		// so the breaker's ratios would trip on almost any of them and nothing
+		// would ever be given up. It only runs right after a pass that moved
+		// its cursor, so the path was healthy a moment ago.
+		if (result.aborted) {
+			result.systemic += systemicFailures.length
+		} else {
+			charge([...entityFailures, ...systemicFailures])
+			if (result.queued > 0) console.warn(`[sync] ${entityType}: ${result.queued} still failing; they stay queued for the next run`)
+		}
+	} else if (targeted) {
 		// A one-off run's failures say nothing about the nightly run, so the
 		// breaker count is left alone and no failed run is charged to a streak.
-		// The end-of-run retry pass is the exception: it charges its failures,
-		// unless a breaker says the path itself was down.
 		if (tripped || outage) {
 			result.systemic++
 			console.error(`[sync] [ALERT] ${entityType}: ${tripped ?? outage}`)
 		}
-		const queueing = !!config.retryQueued && !tripped && !outage && !result.aborted
-		if (queueing) charge([...entityFailures, ...systemicFailures])
-		else result.systemic += systemicFailures.length
+		result.systemic += systemicFailures.length
 		if (result.retryable > 0) {
-			console.warn(queueing
-				? `[sync] ${entityType}: ${result.queued} still failing; they stay queued for the next run`
-				: `[sync] ${entityType}: ${result.retryable} retryable failure(s); rerun these ids: ${retryKeys.join(',')}`)
+			console.warn(`[sync] ${entityType}: ${result.retryable} retryable failure(s); rerun these ids: ${retryKeys.join(',')}`)
 		}
 	} else {
 		let breakerHolds = false

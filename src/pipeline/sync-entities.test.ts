@@ -792,18 +792,37 @@ describe('the retry queue', () => {
 		expect(fourth.retry).toBeUndefined()
 	})
 
-	test('retries that all fail the same way trip the breaker and charge nothing', async () => {
+	test('the retry pass charges every failure, though all its ids failing would trip the breaker', async () => {
 		const failing = new Set(range(12))
 		const client = clientFailing(failing)
-		// Twelve distinct-enough games fail on night 1 among many writes, so they're queued.
+		// Twelve games fail on night 1 among many writes, so they're queued.
 		day(1)
-		const first = await syncWithRetryQueue(config(client, { breakerSameError: 100, entityFailureRatio: 0.9 }), igdbWith(range(100)).igdb, {} as AtprotoClient, state)
+		const first = await syncWithRetryQueue(config(client, { breakerSameError: 100 }), igdbWith(range(100)).igdb, {} as AtprotoClient, state)
 		expect(first.result.queued).toBe(12)
 		day(2)
 		const second = await syncWithRetryQueue(config(client), igdbWith([200]).igdb, {} as AtprotoClient, state)
-		expect(second.retry?.systemic).toBe(1)
-		expect(second.retry?.queued).toBe(0)
-		expect(state.getFailureStreak('game', '1')).toBe(1)
+		expect(second.retry?.systemic).toBe(0)
+		expect(second.retry?.queued).toBe(12)
+		expect(state.getFailureStreak('game', '1')).toBe(2)
+	})
+
+	test('a retry pass that stops on an auth refusal charges nothing', async () => {
+		const failing = new Set([2])
+		day(1); await syncWithRetryQueue(config(clientFailing(failing)), igdbWith([1, 2]).igdb, {} as AtprotoClient, state)
+		day(2)
+		let calls = 0
+		const client = {
+			getGameByIgdbId: vi.fn(async () => null),
+			getRecord: vi.fn(async () => null),
+			// The incremental pass's one write works; the retry's is refused.
+			createContribution: vi.fn(async () => {
+				if (++calls > 1) throw new ContributionRequestError('createContribution', 401, 'refused')
+				return { uri: 'at://x/c/1' }
+			}),
+		} as unknown as ContributionClient
+		const second = await syncWithRetryQueue(config(client), igdbWith([3]).igdb, {} as AtprotoClient, state)
+		expect(second.retry?.aborted).toBeDefined()
+		expect(state.getFailureStreak('game', '2')).toBe(1)
 	})
 
 	test('a queued id IGDB no longer returns is dropped from the queue', async () => {
