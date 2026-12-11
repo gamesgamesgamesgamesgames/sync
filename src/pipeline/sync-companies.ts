@@ -14,6 +14,7 @@ import type { StateManager } from '../state.js'
 import type { IGDBCompany, IGDBWebsite } from '../igdb/types.js'
 import { IGDB_WEBSITE_CATEGORY } from '../igdb/types.js'
 import { errorLabel } from '../helpers.js'
+import type { RunBudget } from '../budget.js'
 
 const COLLECTION_PROFILE = 'games.gamesgamesgamesgames.org.profile'
 const BATCH_SIZE = 50
@@ -88,6 +89,7 @@ export async function syncNewCompanies(
 	igdb: IGDBClient,
 	atproto: AtprotoClient,
 	state: StateManager,
+	budget?: RunBudget,
 ): Promise<void> {
 	const syncStartedAt = Math.floor(Date.now() / 1000)
 	const lastSyncAt = state.getLastSyncAt('org')
@@ -144,6 +146,11 @@ export async function syncNewCompanies(
 	}
 
 	for await (const { items } of igdb.paginate<IGDBCompany>('companies', fields, 0, where)) {
+		if (budget?.outOfTime()) {
+			await flushCreates()
+			console.warn(`[sync] org: out of time; the cursor stays so the next run looks again (created=${created}, skipped=${skipped}, failed=${failed})`)
+			return
+		}
 		for (const company of items) {
 			if (state.hasEntity('org', company.id)) {
 				skipped++

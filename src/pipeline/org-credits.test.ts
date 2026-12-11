@@ -6,6 +6,7 @@ import { StateManager } from '../state.js'
 import { ContributionRequestError } from '../contributions/client.js'
 import type { IGDBInvolvedCompany } from '../igdb/types.js'
 import { creditRkey, syncOrgCredits, type OrgCreditsOptions } from './org-credits.js'
+import { RunBudget } from '../budget.js'
 
 const CATALOGUE = 'did:web:catalogue.test'
 const GAME = (n: number) => `at://${CATALOGUE}/games.gamesgamesgamesgames.game/g${n}`
@@ -57,6 +58,16 @@ describe('syncOrgCredits', () => {
 
 	const run = (w: ReturnType<typeof world>, options: Partial<OrgCreditsOptions> = {}) =>
 		syncOrgCredits(w.igdb as never, w.atproto as never, w.contributions as never, state, { ...OPTIONS, ...options })
+
+	test('a run that is out of time writes no credits and leaves the queue', async () => {
+		state.setEntity('org', 10, ORG(10))
+		state.enqueueCredits(1, [dev(100, 10)])
+		const w = world()
+		const r = await run(w, { budget: new RunBudget(0, 10, () => 1) })
+		expect(r.written).toBe(0)
+		expect(w.atproto.applyCreates).not.toHaveBeenCalled()
+		expect(state.getCreditQueueSize()).toBe(1)
+	})
 
 	test('writes a credit with real game and org strongRefs at a deterministic rkey, into the catalogue repo', async () => {
 		state.setEntity('org', 10, ORG(10))

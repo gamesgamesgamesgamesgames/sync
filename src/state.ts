@@ -365,11 +365,22 @@ export class StateManager {
 		const row = this.db
 			.prepare('SELECT runs, last_run_at FROM failure_streaks WHERE type = ? AND igdb_id = ?')
 			.get(type, id) as { runs: number; last_run_at: number } | undefined
-		const runs = !row ? 1 : row.last_run_at === runAt ? row.runs : row.runs + 1
+		const runs = !row ? 1 : row.last_run_at === runAt ? Math.max(row.runs, 1) : row.runs + 1
 		this.db
 			.prepare('INSERT OR REPLACE INTO failure_streaks (type, igdb_id, runs, last_run_at, last_error, error_class) VALUES (?, ?, ?, ?, ?, ?)')
 			.run(type, id, runs, runAt, error.slice(0, 500), errorClass ?? null)
 		return runs
+	}
+
+	/**
+	 * Queue an entity for retry without counting a failed run against it, so
+	 * the cursor can move past it before the run decides whether to charge it.
+	 * An entity already in the queue is left as it is.
+	 */
+	holdForRetry(type: EntityType, igdbId: number | string, runAt: number, error: string, errorClass: string): void {
+		this.db
+			.prepare('INSERT OR IGNORE INTO failure_streaks (type, igdb_id, runs, last_run_at, last_error, error_class) VALUES (?, ?, 0, ?, ?, ?)')
+			.run(type, String(igdbId), runAt, error.slice(0, 500), errorClass)
 	}
 
 	/**

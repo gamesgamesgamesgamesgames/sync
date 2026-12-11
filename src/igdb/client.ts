@@ -12,6 +12,18 @@ const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token'
 const MAX_REQUESTS_PER_SECOND = 4
 const PAGE_SIZE = 500
 
+export interface ChangedPage<T> {
+	items: T[]
+	offset: number
+	/** An updated_at the cursor can move to once this page is processed. */
+	checkpoint: number
+}
+
+function updatedAt(item: { id: number; updated_at?: number }): number {
+	if (item.updated_at === undefined) throw new Error(`IGDB item ${item.id} has no updated_at; add it to the fields`)
+	return item.updated_at
+}
+
 interface TwitchToken {
 	access_token: string
 	expires_in: number
@@ -157,6 +169,45 @@ export class IGDBClient {
 			if (items.length < PAGE_SIZE) {
 				break
 			}
+		}
+	}
+
+	/**
+	 * Page through everything updated after `since`, oldest change first.
+	 * Pages are keyed on updated_at, not offsets, so an entity that changes
+	 * mid-walk moves to the end instead of shifting later pages; ties on a
+	 * page's last updated_at are walked by id.
+	 */
+	async *changedSince<T extends { id: number; updated_at?: number }>(
+		endpoint: string,
+		fields: string,
+		since: number,
+	): AsyncGenerator<ChangedPage<T>> {
+		let offset = 0
+
+		while (true) {
+			const head = await this.query<T>(endpoint, `${fields} where updated_at > ${since}; sort updated_at asc; limit ${PAGE_SIZE};`)
+			if (head.length === 0) return
+
+			const edge = updatedAt(head[head.length - 1]!)
+			let items = head.filter((item) => updatedAt(item) < edge)
+			let lastId = 0
+
+			while (true) {
+				const tied = await this.query<T>(endpoint, `${fields} where updated_at = ${edge} & id > ${lastId}; sort id asc; limit ${PAGE_SIZE};`)
+				const done = tied.length < PAGE_SIZE
+				items = items.concat(tied)
+				if (items.length > 0) {
+					yield { items, offset, checkpoint: done ? edge : edge - 1 }
+					offset += items.length
+				}
+				if (done) break
+				lastId = tied[tied.length - 1]!.id
+				items = []
+			}
+
+			if (head.length < PAGE_SIZE) return
+			since = edge
 		}
 	}
 

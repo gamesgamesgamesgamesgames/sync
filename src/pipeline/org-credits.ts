@@ -24,6 +24,7 @@ import type { StateManager } from '../state.js'
 import type { ContributionClient } from '../contributions/client.js'
 import type { IGDBInvolvedCompany } from '../igdb/types.js'
 import { mapOrgCredit } from '../atproto/mapping.js'
+import type { RunBudget } from '../budget.js'
 import { IGDB_IDS_PAGE_SIZE, breakerTrips, classifyFailure, igdbIdWhereClauses, type BreakerLimits } from './sync-entities.js'
 
 const COLLECTION = 'games.gamesgamesgamesgames.org.credit'
@@ -42,6 +43,7 @@ export interface OrgCreditsOptions {
 	/** Runs a game may wait (for its catalogue game or an org profile) before it is dropped. */
 	maxAttempts: number
 	breaker: BreakerLimits
+	budget?: RunBudget
 }
 
 export interface OrgCreditsResult {
@@ -126,7 +128,7 @@ export async function syncOrgCredits(
 
 	try {
 		for (const entry of queue) {
-			if (result.written >= options.maxWrites) break
+			if (result.written >= options.maxWrites || options.budget?.outOfTime()) break
 			result.games++
 			const igdbId = entry.igdbId
 			const wanted = (entry.involved as IGDBInvolvedCompany[]).filter((ic) => {
