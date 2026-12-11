@@ -15,6 +15,8 @@
 
 import 'dotenv/config'
 
+import { timestampConsole } from './log-timestamps.js'
+import { RunBudget } from './budget.js'
 import { IGDBClient } from './igdb/client.js'
 import { AtprotoClient } from './atproto/client.js'
 import { StateManager } from './state.js'
@@ -43,6 +45,8 @@ import type {
 	IGDBGame,
 } from './igdb/types.js'
 
+timestampConsole()
+
 async function main() {
 	// Checked first, so a bad file fails before anything logs in.
 	const idsFile = igdbIdsArg(process.argv.slice(2))
@@ -50,6 +54,7 @@ async function main() {
 	const creditsFile = igdbIdsArg(process.argv.slice(2), '--backfill-credits')
 	const creditIds = creditsFile ? readIgdbIds(creditsFile, '--backfill-credits') : undefined
 	const passes = syncPasses(igdbIds, creditIds)
+	const budget = igdbIds || creditIds ? undefined : RunBudget.fromEnv()
 
 	const {
 		TWITCH_CLIENT_ID,
@@ -121,13 +126,13 @@ async function main() {
 	assertCatalogueAccount(atproto.getDid(), process.env.PENTARACT_DID)
 	const blobUploader = new MirroringBlobUploader(contributionClient, atproto, state, contributionClient)
 
-	const shutdown = () => {
-		console.log('\n[shutdown] Closing state...')
+	const shutdown = (signal: NodeJS.Signals, code: number) => {
+		console.log(`[shutdown] ${signal}: closing state; the next run resumes from the last finished page`)
 		state.close()
-		process.exit(0)
+		process.exit(code)
 	}
-	process.on('SIGINT', shutdown)
-	process.on('SIGTERM', shutdown)
+	process.on('SIGINT', () => shutdown('SIGINT', 130))
+	process.on('SIGTERM', () => shutdown('SIGTERM', 143))
 
 	console.log(igdbIds ? `=== IGDB → atproto Targeted Sync (${igdbIds.length} games from ${idsFile}) ===`
 		: creditIds ? `=== IGDB → atproto Credits Backfill (${creditIds.length} games from ${creditsFile}) ===`
@@ -162,6 +167,7 @@ async function main() {
 		].join(' '),
 		collection: 'games.gamesgamesgamesgames.platform',
 		mapRecord: async (item) => mapPlatform(item, igdb, atproto, state),
+		budget,
 	}
 	if (passes.has('platform')) trackWithRetries('platform', await syncWithRetryQueue(platformConfig, igdb, atproto, state))
 
@@ -226,6 +232,7 @@ async function main() {
 		happyviewApiKey: process.env.HAPPYVIEW_API_KEY,
 		startOffset: state.getLastSyncAt('game') ? 0 : state.getEntityCount('game'),
 		igdbIds,
+		budget,
 		mapRecord: async (item) => {
 			// For existing games, fetch the current record for media comparison
 			const existingUri = state.getEntity('game', item.id)
@@ -268,6 +275,7 @@ async function main() {
 		getStateKey: (item) => `c_${item.id}`,
 		retryIdOf: (key) => (/^c_\d+$/.test(key) ? Number(key.slice(2)) : undefined),
 		mapRecord: async (item) => mapCollection(item, state),
+		budget,
 	}
 	if (passes.has('collection')) trackWithRetries('collection', await syncWithRetryQueue(collectionConfig, igdb, atproto, state))
 
@@ -280,18 +288,20 @@ async function main() {
 		getStateKey: (item) => `f_${item.id}`,
 		retryIdOf: (key) => (/^f_\d+$/.test(key) ? Number(key.slice(2)) : undefined),
 		mapRecord: async (item) => mapFranchise(item, state),
+		budget,
+		sharesCursor: true,
 	}
 	if (passes.has('franchise')) trackWithRetries('franchise', await syncWithRetryQueue(franchiseConfig, igdb, atproto, state))
 
 	// 7. Sync new companies — create org profiles for any companies
 	//    encountered in game updates that don't have profiles yet.
-	if (passes.has('companies')) await syncNewCompanies(igdb, atproto, state)
+	if (passes.has('companies') && !budget?.outOfTime()) await syncNewCompanies(igdb, atproto, state)
 
 	// 8. Org credits for queued games whose catalogue game exists, after the
 	//    company sync so new companies have profiles to point at. Capped per
 	//    run to stay inside the catalogue PDS's write limits; what's left
 	//    stays queued for the next run.
-	if (passes.has('orgCredits')) {
+	if (passes.has('orgCredits') && !budget?.outOfTime()) {
 		for (const id of creditIds ?? []) state.enqueueCredits(id, null)
 		const credits = await syncOrgCredits(igdb, atproto, contributionClient, state, {
 			maxGames: envNumber('SYNC_CREDIT_MAX_GAMES', creditIds ? Number.MAX_SAFE_INTEGER : 5000),
@@ -332,6 +342,11 @@ async function main() {
 	if (held) {
 		attention.push(held.attention)
 		console.warn(`[sync] [ALERT] ${held.attention}. Once they map, the next run proposes them; to do it now, rerun with --igdb-ids and these ids:\n${held.rerun}`)
+	}
+
+	const stop = budget?.stop()
+	if (stop) {
+		console.warn(`[sync] The run budget ${budget!.describe(stop)} after ${budget!.spent} writes; the next run picks up where this one stopped`)
 	}
 
 	console.log('=== Sync complete! ===')
