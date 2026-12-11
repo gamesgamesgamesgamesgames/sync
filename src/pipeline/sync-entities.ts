@@ -367,13 +367,7 @@ export async function syncEntityType<T extends { id: number }>(
 	let writeAttempts = 0
 	const contributionClient = config.contributionClient && countingClient(config.contributionClient, () => { writeAttempts++ })
 
-	if (lastSyncAt && !targeted) {
-		const ageHours = (syncStartedAt - lastSyncAt) / 3600
-		if (ageHours > cursorAlertHours) {
-			result.cursorAlert = true
-			console.warn(`[sync] [ALERT] ${entityType}: the cursor is ${Math.round(ageHours)}h old (limit ${cursorAlertHours}h). Something has held it back for several runs; check the retryable failures below.`)
-		}
-	}
+	const cursorAgeHours = lastSyncAt && !targeted ? (syncStartedAt - lastSyncAt) / 3600 : 0
 
 	/**
 	 * Record a failure. Retryable failures are charged to their entity's
@@ -426,21 +420,24 @@ export async function syncEntityType<T extends { id: number }>(
 
 	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError }
 
-	/** Queue the page's failures, then move the cursor past it, until the breaker trips or a failure can't be queued. */
+	/**
+	 * Queue the failures since the last checkpoint, then move the cursor past
+	 * this page. While the breaker trips the page is skipped, and the next
+	 * page decides again. A failure with no key stops checkpoints for the run.
+	 */
 	const advanceCheckpoint = (to: number) => {
+		if (unkeyedFailures > 0) checkpointing = false
 		if (!checkpointing) return
 		if (
-			unkeyedFailures > 0
-			|| breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
+			breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
 			|| breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
-		) {
-			checkpointing = false
-			return
-		}
+		) return
 		for (const { key, message, kind } of sinceCheckpoint) state.holdForRetry(entityType, key, syncStartedAt, message, kind)
 		sinceCheckpoint.length = 0
-		state.setLastSyncAt(entityType, to)
+		state.setLastSyncAt(entityType, Math.min(to, syncStartedAt))
 	}
+
+	let batches = 0
 
 	try {
 		for await (const { items, offset, checkpoint } of prefetch(pages())) {
@@ -451,6 +448,7 @@ export async function syncEntityType<T extends { id: number }>(
 				break
 			}
 
+			batches++
 			const batchStart = Date.now()
 			const writesBefore = writeAttempts
 			console.log(`  [sync] ${entityType}: got ${items.length} items at offset ${offset}`)
@@ -654,6 +652,13 @@ export async function syncEntityType<T extends { id: number }>(
 		if (!(err instanceof StopRun)) throw err
 		result.aborted = err.message
 		console.error(`[sync] [ALERT] ${entityType}: ${err.message}`)
+	}
+
+	// A pass the budget stopped before its first batch never had a turn, so
+	// its cursor's age says nothing new.
+	if (cursorAgeHours > cursorAlertHours && !(result.stopped && batches === 0)) {
+		result.cursorAlert = true
+		console.warn(`[sync] [ALERT] ${entityType}: the cursor was ${Math.round(cursorAgeHours)}h old at the start of this run (limit ${cursorAlertHours}h). Something has held it back for several runs; check the retryable failures.`)
 	}
 
 	// Circuit breakers. When a large share of the run failed per-entity, the

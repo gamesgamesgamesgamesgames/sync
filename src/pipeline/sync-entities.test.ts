@@ -1039,6 +1039,42 @@ describe('checkpoints and the run budget', () => {
 		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 1)
 	})
 
+	test('a breaker trip early in the run skips checkpoints only until the failures are a small share again', async () => {
+		const shapes = ['alpha', 'bravo', 'charlie', 'delta', 'echo']
+		const client = writingClient((id) => (id <= 5 ? new ContributionRequestError('createContribution', 500, `${shapes[id - 1]} broke`) : null))
+		const later = Array.from({ length: 30 }, (_, i) => 100 + i)
+		await expect(syncEntityType(config(client), pagedIgdb([[1, 2, 3, 4, 5], later, [6]], 2), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2)
+		expect(state.getRetryQueue('game').map((e) => [e.key, e.runs])).toEqual([['1', 0], ['2', 0], ['3', 0], ['4', 0], ['5', 0]])
+	})
+
+	test('a checkpoint past the start of the run is capped at it', async () => {
+		const startedAt = PREVIOUS_CURSOR + 86400
+		const igdb = {
+			async *changedSince() {
+				yield { items: [{ id: 1 }], offset: 0, checkpoint: startedAt + 3600 }
+				throw new Error('killed')
+			},
+		} as unknown as IGDBClient
+		await expect(syncEntityType(config(ok()), igdb, {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(startedAt)
+	})
+
+	test('a stale cursor alerts, unless the budget stopped the pass before its first batch', async () => {
+		const spent = new RunBudget(Number.MAX_SAFE_INTEGER, 1)
+		spent.spend(1)
+		vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + 10 * 86400) * 1000)
+		const skipped = await syncEntityType(config(ok(), { budget: spent }), pagedIgdb([[1, 2]]), {} as AtprotoClient, state)
+		expect(skipped.stopped).toBe(BudgetStop.Writes)
+		expect(skipped.cursorAlert).toBe(false)
+
+		const budget = new RunBudget(Number.MAX_SAFE_INTEGER, 2)
+		const partial = await syncEntityType(config(ok(), { budget }), pagedIgdb([[1, 2], [3, 4]]), {} as AtprotoClient, state)
+		expect(partial.stopped).toBe(BudgetStop.Writes)
+		expect(partial.cursorAlert).toBe(true)
+		expect(needsAttention(partial)).toBe(true)
+	})
+
 	test('the budget stops the pass between pages; the cursor stays at the last checkpoint and nothing alerts', async () => {
 		const budget = new RunBudget(Number.MAX_SAFE_INTEGER, 4)
 		const client = ok()

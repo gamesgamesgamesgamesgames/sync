@@ -295,18 +295,19 @@ async function main() {
 
 	// 7. Sync new companies — create org profiles for any companies
 	//    encountered in game updates that don't have profiles yet.
-	if (passes.has('companies') && !budget?.outOfTime()) await syncNewCompanies(igdb, atproto, state)
+	if (passes.has('companies')) await syncNewCompanies(igdb, atproto, state, budget)
 
 	// 8. Org credits for queued games whose catalogue game exists, after the
 	//    company sync so new companies have profiles to point at. Capped per
 	//    run to stay inside the catalogue PDS's write limits; what's left
 	//    stays queued for the next run.
-	if (passes.has('orgCredits') && !budget?.outOfTime()) {
+	if (passes.has('orgCredits')) {
 		for (const id of creditIds ?? []) state.enqueueCredits(id, null)
 		const credits = await syncOrgCredits(igdb, atproto, contributionClient, state, {
 			maxGames: envNumber('SYNC_CREDIT_MAX_GAMES', creditIds ? Number.MAX_SAFE_INTEGER : 5000),
 			maxWrites: envNumber('SYNC_CREDIT_MAX_WRITES', creditIds ? 20000 : 2000),
 			maxAttempts: envNumber('SYNC_CREDIT_MAX_ATTEMPTS', 7),
+			budget,
 			breaker: {
 				ratio: envNumber('SYNC_ENTITY_FAILURE_RATIO', 0.2),
 				minFailures: envNumber('SYNC_BREAKER_MIN_FAILURES', 5),
