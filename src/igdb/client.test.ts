@@ -96,3 +96,67 @@ describe('IGDBClient.query', () => {
 		await expect(client(doFetch).query('games', 'fields id;')).rejects.toThrow('IGDB games failed: 504')
 	})
 })
+
+describe('IGDBClient.changedSince', () => {
+	/** A client whose query() answers from `answer` and records each body. */
+	function client(answer: (body: string) => Array<{ id: number; updated_at?: number }>) {
+		const bodies: string[] = []
+		const c = new IGDBClient('id', 'secret')
+		c.query = (async (_endpoint: string, body: string) => {
+			bodies.push(body)
+			return answer(body)
+		}) as IGDBClient['query']
+		return { c, bodies }
+	}
+
+	const games = (from: number, count: number, updatedAt: (id: number) => number) =>
+		Array.from({ length: count }, (_, i) => ({ id: from + i, updated_at: updatedAt(from + i) }))
+
+	async function collect(c: IGDBClient, since: number) {
+		const pages = []
+		for await (const page of c.changedSince('games', 'fields name, updated_at;', since)) {
+			pages.push({ ids: page.items.map((i) => i.id), offset: page.offset, checkpoint: page.checkpoint })
+		}
+		return pages
+	}
+
+	test('asks for changes oldest first, from offset 0, and checkpoints at the last updated_at', async () => {
+		const all = games(1, 3, (id) => 100 + id)
+		const { c, bodies } = client((body) => {
+			if (body.includes('updated_at > 100;')) return all
+			if (body.includes('updated_at = 103 & id > 0;')) return all.filter((g) => g.updated_at === 103)
+			return []
+		})
+		expect(await collect(c, 100)).toEqual([{ ids: [1, 2, 3], offset: 0, checkpoint: 103 }])
+		expect(bodies).toEqual([
+			'fields name, updated_at; where updated_at > 100; sort updated_at asc; limit 500;',
+			'fields name, updated_at; where updated_at = 103 & id > 0; sort id asc; limit 500;',
+		])
+	})
+
+	test('walks entities tied on a full page\'s last updated_at by id, then carries on past them', async () => {
+		const before = games(1, 300, () => 50)
+		const tied = games(1000, 700, () => 60)
+		const after = games(5000, 2, () => 70)
+		const { c } = client((body) => {
+			if (body.includes('updated_at > 10;')) return [...before, ...tied.slice(0, 200)]
+			if (body.includes('updated_at = 60 & id > 0;')) return tied.slice(0, 500)
+			if (body.includes('updated_at = 60 & id > 1499;')) return tied.slice(500)
+			if (body.includes('updated_at > 60;')) return after
+			if (body.includes('updated_at = 70 & id > 0;')) return after
+			return []
+		})
+		const pages = await collect(c, 10)
+		expect(pages.map((p) => [p.ids.length, p.offset, p.checkpoint])).toEqual([
+			[800, 0, 59],
+			[200, 800, 60],
+			[2, 1000, 70],
+		])
+		expect(pages.flatMap((p) => p.ids)).toEqual([...before, ...tied, ...after].map((g) => g.id))
+	})
+
+	test('an entity without updated_at is an error, not a silent skip', async () => {
+		const { c } = client(() => [{ id: 1 }])
+		await expect(collect(c, 0)).rejects.toThrow('IGDB item 1 has no updated_at')
+	})
+})

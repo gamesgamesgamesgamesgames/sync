@@ -50,14 +50,19 @@ export async function* prefetch<T>(
 ): AsyncGenerator<T> {
 	let nextPromise = source.next()
 
-	while (true) {
-		const result = await nextPromise
-		if (result.done) break
+	try {
+		while (true) {
+			const result = await nextPromise
+			if (result.done) break
 
-		// Start fetching the next page immediately
-		nextPromise = source.next()
+			// Start fetching the next page immediately
+			nextPromise = source.next()
 
-		yield result.value
+			yield result.value
+		}
+	} finally {
+		// A caller that stops early leaves the prefetched page unread.
+		nextPromise.catch(() => {})
 	}
 }
 

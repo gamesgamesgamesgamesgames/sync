@@ -8,6 +8,7 @@ import { ContributionRequestError, RecordReadError, type ContributionClient } fr
 import { RecordUnreadableError } from '../contributions/handler.js'
 import { PdsResolutionError } from '../atproto/pds-resolver.js'
 import type { IGDBClient } from '../igdb/client.js'
+import { BudgetStop, RunBudget } from '../budget.js'
 import type { AtprotoClient } from '../atproto/client.js'
 import { IGDB_IDS_PAGE_SIZE, breakerTrips, classifyFailure, errorShape, igdbIdWhereClauses, isPermanentFailure, needsAttention, queuedRetryIds, syncEntityType, syncWithRetryQueue, type SyncEntityConfig } from './sync-entities.js'
 
@@ -17,6 +18,9 @@ function fakeIgdb(ids: number[]): IGDBClient {
 	return {
 		async *paginate() {
 			yield { items: ids.map((id) => ({ id })), offset: 0 }
+		},
+		async *changedSince(_endpoint: string, _fields: string, since: number) {
+			yield { items: ids.map((id) => ({ id })), offset: 0, checkpoint: since + 1 }
 		},
 	} as unknown as IGDBClient
 }
@@ -577,6 +581,10 @@ describe('syncEntityType with igdbIds', () => {
 				const ids = /^where id = \(([\d,]+)\);$/.exec(where)?.[1]?.split(',').map(Number) ?? [1, 2, 3]
 				yield { items: ids.map((id) => ({ id })), offset: startOffset }
 			},
+			async *changedSince(_endpoint: string, _fields: string, since: number) {
+				calls.push({ startOffset: 0, where: `changedSince: updated_at > ${since}` })
+				yield { items: [1, 2, 3].map((id) => ({ id })), offset: 0, checkpoint: since + 1 }
+			},
 		} as unknown as IGDBClient
 		return { igdb, calls }
 	}
@@ -655,12 +663,12 @@ describe('syncEntityType with igdbIds', () => {
 		expect(mapRecord).toHaveBeenCalledTimes(1)
 	})
 
-	test('without igdbIds the run is unchanged: updated_at, startOffset, cursor', async () => {
+	test('without igdbIds the run walks what changed since the cursor, then moves it', async () => {
 		state.setLastSyncAt('game', PREVIOUS_CURSOR)
 		vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + 86400) * 1000)
 		const { igdb, calls } = recordingIgdb()
 		const r = await run(igdb, ok(), { startOffset: 0 })
-		expect(calls).toEqual([{ startOffset: 0, where: `where updated_at > ${PREVIOUS_CURSOR};` }])
+		expect(calls).toEqual([{ startOffset: 0, where: `changedSince: updated_at > ${PREVIOUS_CURSOR}` }])
 		expect(r.cursorAdvanced).toBe(true)
 		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 86400)
 	})
@@ -698,6 +706,9 @@ describe('the retry queue', () => {
 				const ids = /^where id = \(([\d,]+)\);$/.exec(where)?.[1]?.split(',').map(Number)
 				if (ids) asked.push(ids)
 				yield { items: (ids ?? changed).map((id) => ({ id })), offset: 0 }
+			},
+			async *changedSince(_endpoint: string, _fields: string, since: number) {
+				yield { items: changed.map((id) => ({ id })), offset: 0, checkpoint: since + 1 }
 			},
 		} as unknown as IGDBClient
 		return { igdb, asked }
@@ -875,8 +886,11 @@ describe('the retry queue', () => {
 		day(2)
 		// IGDB answers the targeted query for 2 and 3 with game 2 only.
 		const igdb = {
-			async *paginate(_e: string, _f: string, _o: number, where: string) {
-				yield { items: (where ? [{ id: 2 }] : [{ id: 9 }]), offset: 0 }
+			async *paginate() {
+				yield { items: [{ id: 2 }], offset: 0 }
+			},
+			async *changedSince(_e: string, _f: string, since: number) {
+				yield { items: [{ id: 9 }], offset: 0, checkpoint: since + 1 }
 			},
 		} as unknown as IGDBClient
 		const second = await syncWithRetryQueue(config(clientFailing(failing)), igdb, {} as AtprotoClient, state)
@@ -936,3 +950,117 @@ describe('the retry queue', () => {
 function range(n: number) {
 	return Array.from({ length: n }, (_, i) => i + 1)
 }
+
+describe('checkpoints and the run budget', () => {
+	let dbPath: string
+	let state: StateManager
+
+	beforeEach(() => {
+		dbPath = join(tmpdir(), `sync-test-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`)
+		state = new StateManager(dbPath)
+		state.setLastSyncAt('game', PREVIOUS_CURSOR)
+		vi.spyOn(Date, 'now').mockReturnValue((PREVIOUS_CURSOR + 86400) * 1000)
+		vi.spyOn(console, 'log').mockImplementation(() => {})
+		vi.spyOn(console, 'warn').mockImplementation(() => {})
+		vi.spyOn(console, 'error').mockImplementation(() => {})
+	})
+
+	afterEach(() => {
+		vi.restoreAllMocks()
+		state.close()
+		for (const suffix of ['', '-wal', '-shm']) {
+			const file = dbPath + suffix
+			if (existsSync(file)) unlinkSync(file)
+		}
+	})
+
+	/** IGDB returning each page of ids in turn, page i checkpointing at the cursor + i + 1; `killAt` throws instead of that page. */
+	function pagedIgdb(pages: number[][], killAt?: number): IGDBClient {
+		return {
+			async *changedSince(_endpoint: string, _fields: string, since: number) {
+				for (const [i, ids] of pages.entries()) {
+					if (i === killAt) throw new Error('killed')
+					yield { items: ids.map((id) => ({ id })), offset: i * 10, checkpoint: since + i + 1 }
+				}
+			},
+			async *paginate(_endpoint: string, _fields: string, _offset: number, where: string) {
+				const ids = /^where id = \(([\d,]+)\);$/.exec(where)?.[1]?.split(',').map(Number) ?? []
+				yield { items: ids.map((id) => ({ id })), offset: 0 }
+			},
+		} as unknown as IGDBClient
+	}
+
+	function writingClient(fail: (id: number) => Error | null): ContributionClient {
+		return contributionClient(async (params) => {
+			const err = fail(Number((params.changes as { name: string }).name.split(' ')[1]))
+			if (err) throw err
+			return { uri: 'at://x/c/1' }
+		})
+	}
+
+	function config(client: ContributionClient, extra: Partial<SyncEntityConfig<{ id: number }>> = {}): SyncEntityConfig<{ id: number }> {
+		return {
+			entityType: 'game',
+			igdbEndpoint: 'games',
+			igdbFields: 'fields name;',
+			collection: 'games.gamesgamesgamesgames.game',
+			contributionClient: client,
+			mapRecord: async (item) => ({ name: `Game ${item.id}`, applicationType: 'game' }),
+			...extra,
+		}
+	}
+
+	const ok = () => writingClient(() => null)
+	const lua500 = (id: number) => new ContributionRequestError('createContribution', 500, `script error for game ${id}`)
+
+	test('a run that dies partway leaves the cursor at the last page it finished', async () => {
+		await expect(syncEntityType(config(ok()), pagedIgdb([[1, 2], [3, 4], [5, 6]], 2), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2)
+	})
+
+	test('a failure on a finished page waits in the retry queue, uncharged, when the run dies', async () => {
+		const client = writingClient((id) => (id === 2 ? lua500(id) : null))
+		await expect(syncEntityType(config(client), pagedIgdb([[1, 2], [3, 4], [5, 6]], 2), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getRetryQueue('game').map((e) => [e.key, e.runs])).toEqual([['2', 0]])
+	})
+
+	test('a run that finishes charges a failure from a checkpointed page once', async () => {
+		const client = writingClient((id) => (id === 2 ? lua500(id) : null))
+		const r = await syncEntityType(config(client), pagedIgdb([[1, 2], [3, 4]]), {} as AtprotoClient, state)
+		expect(r.cursorAdvanced).toBe(true)
+		expect(state.getFailureStreak('game', '2')).toBe(1)
+	})
+
+	test('once the breaker trips, the cursor stays at the page before it', async () => {
+		const failing = new Set([11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+		const client = writingClient((id) => (failing.has(id) ? lua500(id) : null))
+		const r = await syncEntityType(config(client), pagedIgdb([[1, 2], [11, 12, 13, 14, 15, 16, 17, 18, 19, 20], [3, 4]]), {} as AtprotoClient, state)
+		expect(r.cursorAdvanced).toBe(false)
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 1)
+	})
+
+	test('the budget stops the pass between pages; the cursor stays at the last checkpoint and nothing alerts', async () => {
+		const budget = new RunBudget(Number.MAX_SAFE_INTEGER, 4)
+		const client = ok()
+		const r = await syncWithRetryQueue(config(client, { budget }), pagedIgdb([[1, 2], [3, 4], [5, 6]]), {} as AtprotoClient, state)
+		expect(r.result.stopped).toBe(BudgetStop.Writes)
+		expect(r.retry).toBeUndefined()
+		expect(client.createContribution).toHaveBeenCalledTimes(4)
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2)
+		expect(needsAttention(r.result)).toBe(false)
+	})
+
+	test('a budget that runs out during the retry pass keeps the untried ids queued', async () => {
+		state.recordFailedRun('game', '7', PREVIOUS_CURSOR, 'earlier', 'entity')
+		const budget = new RunBudget(Number.MAX_SAFE_INTEGER, 2)
+		const r = await syncWithRetryQueue(config(ok(), { budget }), pagedIgdb([[1, 2]]), {} as AtprotoClient, state)
+		expect(r.result.cursorAdvanced).toBe(true)
+		expect(r.retry?.stopped).toBe(BudgetStop.Writes)
+		expect(state.getRetryQueue('game').map((e) => e.key)).toEqual(['7'])
+	})
+
+	test('a config sharing its cursor never checkpoints it', async () => {
+		await expect(syncEntityType(config(ok(), { sharesCursor: true }), pagedIgdb([[1, 2], [3, 4]], 1), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
+	})
+})

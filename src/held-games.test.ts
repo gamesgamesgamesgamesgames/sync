@@ -37,7 +37,7 @@ describe('held games', () => {
 			getRecord: vi.fn(async () => null),
 			createContribution: vi.fn(async () => ({ uri: 'at://x/c/1' })),
 		} as unknown as ContributionClient
-		const igdb = { async *paginate() { yield { items: [{ id: 1 }, { id: 2 }], offset: 0 } } } as unknown as IGDBClient
+		const igdb = { async *changedSince() { yield { items: [{ id: 1 }, { id: 2 }], offset: 0, checkpoint: 1_781_308_801 } } } as unknown as IGDBClient
 		const r = await syncEntityType<{ id: number }>({
 			entityType: 'game',
 			igdbEndpoint: 'games',

@@ -16,6 +16,7 @@ import { RecordUnreadableError, syncGameViaContribution, type ContributionSyncRe
 import { errorLabel, prefetch } from '../helpers.js'
 import { flushBatch, type PendingRecord } from './batch.js'
 import { ConcurrencyPool } from '../concurrency.js'
+import type { BudgetStop, RunBudget } from '../budget.js'
 
 export interface SyncEntityConfig<T extends { id: number }> {
 	entityType: EntityType
@@ -82,6 +83,10 @@ export interface SyncEntityConfig<T extends { id: number }> {
 	breakerSameError?: number
 	/** Consecutive tripped runs after which failures are charged again (default SYNC_BREAKER_MAX_TRIPS or 3). */
 	maxBreakerTrips?: number
+	/** Checked before each batch; the pass stops cleanly once it's spent. */
+	budget?: RunBudget
+	/** Another config reads and writes this entity type's cursor, so this one never checkpoints it mid-run. */
+	sharesCursor?: boolean
 }
 
 export interface SyncResult {
@@ -103,6 +108,8 @@ export interface SyncResult {
 	cursorAlert: boolean
 	/** Why the run stopped early, if it did. */
 	aborted?: string
+	/** The run budget ran out before the pass finished. */
+	stopped?: BudgetStop
 }
 
 /** True when a run needs a human: exit non-zero so systemd OnFailure alerts. */
@@ -345,6 +352,8 @@ export async function syncEntityType<T extends { id: number }>(
 	const systemicFailures: QueuedFailure[] = []
 	// Retryable failures with no entity key to queue them under.
 	let unkeyedFailures = 0
+	const sinceCheckpoint: QueuedFailure[] = []
+	let checkpointing = !targeted && !!lastSyncAt && !config.sharesCursor
 	const retryKeys: string[] = []
 	/** An entity succeeded (or was skipped as unchanged): it leaves the retry queue. */
 	const succeeded = (key: string) => state.clearFailureStreak(entityType, key)
@@ -389,6 +398,7 @@ export async function syncEntityType<T extends { id: number }>(
 			const failure = { key, message: (err as Error)?.message ?? String(err), kind }
 			if (kind === 'systemic') systemicFailures.push(failure)
 			else entityFailures.push(failure)
+			sinceCheckpoint.push(failure)
 		} else {
 			// Nothing to queue it under, so only holding the cursor keeps it.
 			unkeyedFailures++
@@ -406,13 +416,43 @@ export async function syncEntityType<T extends { id: number }>(
 	}
 
 	const wheres = targeted ? igdbIdWhereClauses(config.igdbIds!) : [where]
-	async function* pages() {
+	async function* pages(): AsyncGenerator<{ items: T[]; offset: number; checkpoint?: number }> {
+		if (lastSyncAt && !targeted) {
+			yield* igdb.changedSince<T>(igdbEndpoint, igdbFields, lastSyncAt!)
+			return
+		}
 		for (const w of wheres) yield* igdb.paginate<T>(igdbEndpoint, igdbFields, startOffset, w)
 	}
 
+	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError }
+
+	/** Queue the page's failures, then move the cursor past it, until the breaker trips or a failure can't be queued. */
+	const advanceCheckpoint = (to: number) => {
+		if (!checkpointing) return
+		if (
+			unkeyedFailures > 0
+			|| breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
+			|| breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
+		) {
+			checkpointing = false
+			return
+		}
+		for (const { key, message, kind } of sinceCheckpoint) state.holdForRetry(entityType, key, syncStartedAt, message, kind)
+		sinceCheckpoint.length = 0
+		state.setLastSyncAt(entityType, to)
+	}
+
 	try {
-		for await (const { items, offset } of prefetch(pages())) {
+		for await (const { items, offset, checkpoint } of prefetch(pages())) {
+			const stop = config.budget?.stop()
+			if (stop) {
+				result.stopped = stop
+				console.warn(`[sync] ${entityType}: the run budget ${config.budget!.describe(stop)}; stopping before offset ${offset}`)
+				break
+			}
+
 			const batchStart = Date.now()
+			const writesBefore = writeAttempts
 			console.log(`  [sync] ${entityType}: got ${items.length} items at offset ${offset}`)
 
 			const createBatch: PendingRecord[] = []
@@ -607,6 +647,8 @@ export async function syncEntityType<T extends { id: number }>(
 
 			const batchElapsed = ((Date.now() - batchStart) / 1000).toFixed(1)
 			console.log(`  [sync] ${entityType}: offset ${offset + items.length} (batch took ${batchElapsed}s)`)
+			config.budget?.spend(writeAttempts - writesBefore)
+			if (checkpoint !== undefined) advanceCheckpoint(checkpoint)
 		}
 	} catch (err) {
 		if (!(err instanceof StopRun)) throw err
@@ -619,7 +661,6 @@ export async function syncEntityType<T extends { id: number }>(
 	// The same limits over systemic-class failures (timeouts, gateway errors,
 	// rate limits) tell a few unlucky requests, which are queued like any
 	// other failure, from an outage of the whole path, which holds the cursor.
-	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError }
 	const tripped = breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
 	const outage = breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
 	// Consecutive tripped runs, and when the first of them ran. A cluster of
@@ -708,18 +749,22 @@ export async function syncEntityType<T extends { id: number }>(
 		}
 
 		// A systemic run (an abort, a breaker holding, an outage) keeps the
-		// cursor, so the next run walks the same changes again. Otherwise every
-		// retryable failure is in the retry queue and the cursor moves on; the
-		// end of the next run retries them by id. A failure with no key can't
-		// be queued, so it holds the cursor too.
+		// cursor at its last checkpoint, so the next run walks the rest again.
+		// Otherwise every retryable failure is in the retry queue and the cursor
+		// moves on; the end of the next run retries them by id. A failure with
+		// no key can't be queued, so it holds the cursor too.
 		const holdCursor = !!result.aborted || breakerHolds || !!outage || unkeyedFailures > 0
 		if (holdCursor) {
 			result.systemic += systemicFailures.length
-			console.warn(`[sync] ${entityType}: ${result.retryable} retryable failure(s) in a systemic run; keeping the cursor at ${lastSyncAt ? new Date(lastSyncAt * 1000).toISOString() : 'none'} so the next run walks them again`)
+			console.warn(`[sync] ${entityType}: ${result.retryable} retryable failure(s) in a systemic run; keeping the cursor at ${cursorLabel(state.getLastSyncAt(entityType))} so the next run walks them again`)
 		} else {
 			charge(systemicFailures)
-			state.setLastSyncAt(entityType, syncStartedAt)
-			result.cursorAdvanced = true
+			if (result.stopped) {
+				console.warn(`[sync] ${entityType}: stopped early; the next run resumes from ${cursorLabel(state.getLastSyncAt(entityType))}`)
+			} else {
+				state.setLastSyncAt(entityType, syncStartedAt)
+				result.cursorAdvanced = true
+			}
 			if (result.queued > 0) {
 				console.warn(`[sync] ${entityType}: ${result.queued} failure(s) queued for retry; the cursor moves on`)
 			}
@@ -727,6 +772,10 @@ export async function syncEntityType<T extends { id: number }>(
 	}
 	console.log(`[sync] ${entityType}: done (created=${result.created}, updated=${result.updated}, skipped=${result.skipped}, failed=${result.failed}, retryable=${result.retryable}, queued=${result.queued}, givenUp=${result.givenUp}, systemic=${result.systemic}${result.aborted ? ', aborted' : ''})`)
 	return result
+}
+
+function cursorLabel(cursor: number | null): string {
+	return cursor ? new Date(cursor * 1000).toISOString() : 'none'
 }
 
 /** The IGDB id behind a state key, when the key is a bare number. */
@@ -784,7 +833,7 @@ export async function syncWithRetryQueue<T extends { id: number }>(
 	// A clean retry pass either cleared each entity (success) or charged it
 	// (a newer last failed run). One still untouched wasn't returned by IGDB,
 	// most likely deleted there, and would otherwise be asked for every night.
-	if (retry.systemic === 0 && !retry.aborted) {
+	if (retry.systemic === 0 && !retry.aborted && !retry.stopped) {
 		const idOf = config.retryIdOf ?? numericKey
 		const gone = state.getRetryQueue(config.entityType, startedAt).filter((e) => idOf(e.key) !== undefined)
 		for (const entry of gone) state.clearFailureStreak(config.entityType, entry.key)
