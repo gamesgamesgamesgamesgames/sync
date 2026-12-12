@@ -16,7 +16,7 @@ const COLLECTION = 'games.gamesgamesgamesgames.org.credit'
 const dev = (icId: number, companyId: number, name = `Studio ${companyId}`): IGDBInvolvedCompany =>
 	({ id: icId, company: { id: companyId, name }, developer: true })
 
-const OPTIONS: OrgCreditsOptions = { maxGames: 100, maxWrites: 100, maxAttempts: 3, breaker: { ratio: 0.2, minFailures: 5, sameError: 10 } }
+const OPTIONS: OrgCreditsOptions = { maxGames: 100, maxWrites: 100, maxAttempts: 3, breaker: { ratio: 0.2, minFailures: 5, sameError: 10, sameErrorRatio: 0.05 } }
 
 describe('syncOrgCredits', () => {
 	let dbPath: string

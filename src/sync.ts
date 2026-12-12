@@ -312,6 +312,7 @@ async function main() {
 				ratio: envNumber('SYNC_ENTITY_FAILURE_RATIO', 0.2),
 				minFailures: envNumber('SYNC_BREAKER_MIN_FAILURES', 5),
 				sameError: envNumber('SYNC_BREAKER_SAME_ERROR', 10),
+				sameErrorRatio: envNumber('SYNC_BREAKER_SAME_ERROR_RATIO', 0.05),
 			},
 		})
 		if (credits.aborted) attention.push(`org credits: ${credits.aborted}`)

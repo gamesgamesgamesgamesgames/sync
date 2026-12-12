@@ -81,6 +81,10 @@ export interface SyncEntityConfig<T extends { id: number }> {
 	breakerMinFailures?: number
 	/** The breaker trips when this many per-entity failures share one error (default SYNC_BREAKER_SAME_ERROR or 10). */
 	breakerSameError?: number
+	/** ...and they're more than this share of write attempts (default SYNC_BREAKER_SAME_ERROR_RATIO or 0.05). */
+	breakerSameErrorRatio?: number
+	/** Consecutive pages the breaker trips on before the walk stops (default SYNC_BREAKER_STOP_PAGES or 3). */
+	breakerStopPages?: number
 	/** Consecutive tripped runs after which failures are charged again (default SYNC_BREAKER_MAX_TRIPS or 3). */
 	maxBreakerTrips?: number
 	/** Checked before each batch; the pass stops cleanly once it's spent. */
@@ -229,6 +233,8 @@ export interface BreakerLimits {
 	ratio: number
 	minFailures: number
 	sameError: number
+	/** Failures sharing one error must also be more than this share of write attempts. */
+	sameErrorRatio: number
 }
 
 /**
@@ -237,9 +243,10 @@ export interface BreakerLimits {
  *
  * - Too many relative to writes attempted. Most games are skipped before they
  *   write anything, so dividing by every game seen would hide a bad deploy.
- * - Too many sharing one error, whatever the ratio. HappyView 2.17.5 answers
+ * - Too many sharing one error, at a lower ratio. HappyView 2.17.5 answers
  *   every Lua error() with the same 500 shape, so a script broken by a deploy
- *   shows up as one message repeated.
+ *   shows up as one message repeated. The ratio keeps a few hundred PDS
+ *   hiccups in a 10k-write run from counting as one cause.
  *
  * Neither trips on fewer than `minFailures`, so one bad game on a quiet night
  * is still counted against that game.
@@ -256,7 +263,7 @@ export function breakerTrips(messages: string[], writeAttempts: number, limits: 
 		shapes.set(shape, (shapes.get(shape) ?? 0) + 1)
 	}
 	for (const [shape, n] of shapes) {
-		if (n >= limits.sameError) {
+		if (n >= limits.sameError && n / Math.max(writeAttempts, 1) > limits.sameErrorRatio) {
 			return `${n} per-entity failures share one error: ${shape.slice(0, 160)}`
 		}
 	}
@@ -359,6 +366,8 @@ export async function syncEntityType<T extends { id: number }>(
 	const succeeded = (key: string) => state.clearFailureStreak(entityType, key)
 	const breakerMinFailures = config.breakerMinFailures ?? envNumber('SYNC_BREAKER_MIN_FAILURES', 5)
 	const breakerSameError = config.breakerSameError ?? envNumber('SYNC_BREAKER_SAME_ERROR', 10)
+	const breakerSameErrorRatio = config.breakerSameErrorRatio ?? envNumber('SYNC_BREAKER_SAME_ERROR_RATIO', 0.05)
+	const breakerStopPages = config.breakerStopPages ?? envNumber('SYNC_BREAKER_STOP_PAGES', 3)
 	const maxBreakerTrips = config.maxBreakerTrips ?? envNumber('SYNC_BREAKER_MAX_TRIPS', 3)
 	// Writes this run attempted: createContribution calls on the contribution
 	// path, record writes on the direct path. Most games are skipped before
@@ -418,23 +427,40 @@ export async function syncEntityType<T extends { id: number }>(
 		for (const w of wheres) yield* igdb.paginate<T>(igdbEndpoint, igdbFields, startOffset, w)
 	}
 
-	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError }
+	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError, sameErrorRatio: breakerSameErrorRatio }
+
+	// Consecutive tripped runs. A cluster of games failing the same way can
+	// trip the breaker every night (re-scanned games with existing
+	// contributions skip before writing, so write attempts stay low), so the
+	// exemption is bounded. Past the bound the breaker is stuck: this run
+	// charges per-entity failures and keeps checkpointing.
+	const tripsKey = `breaker_trips_${entityType}`
+	const previousTrips = state.getMetaNumber(tripsKey) ?? 0
+	const breakerStuck = previousTrips >= maxBreakerTrips
+
+	let trippedPages = 0
 
 	/**
 	 * Queue the failures since the last checkpoint, then move the cursor past
-	 * this page. While the breaker trips the page is skipped, and the next
-	 * page decides again. A failure with no key stops checkpoints for the run.
+	 * this page. While the breaker trips the page is skipped and the next page
+	 * decides again; returns why the walk should stop once it has tripped on
+	 * breakerStopPages pages in a row. A failure with no key stops checkpoints
+	 * for the run.
 	 */
-	const advanceCheckpoint = (to: number) => {
+	const advanceCheckpoint = (to: number): string | undefined => {
 		if (unkeyedFailures > 0) checkpointing = false
-		if (!checkpointing) return
-		if (
-			breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
-			|| breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
-		) return
+		if (!checkpointing) return undefined
+		const trip = (breakerStuck ? null : breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits))
+			?? breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
+		if (trip) {
+			trippedPages++
+			return trippedPages >= breakerStopPages ? trip : undefined
+		}
+		trippedPages = 0
 		for (const { key, message, kind } of sinceCheckpoint) state.holdForRetry(entityType, key, syncStartedAt, message, kind)
 		sinceCheckpoint.length = 0
 		state.setLastSyncAt(entityType, Math.min(to, syncStartedAt))
+		return undefined
 	}
 
 	let batches = 0
@@ -646,7 +672,11 @@ export async function syncEntityType<T extends { id: number }>(
 			const batchElapsed = ((Date.now() - batchStart) / 1000).toFixed(1)
 			console.log(`  [sync] ${entityType}: offset ${offset + items.length} (batch took ${batchElapsed}s)`)
 			config.budget?.spend(writeAttempts - writesBefore)
-			if (checkpoint !== undefined) advanceCheckpoint(checkpoint)
+			const halt = checkpoint === undefined ? undefined : advanceCheckpoint(checkpoint)
+			if (halt) {
+				console.error(`[sync] [ALERT] ${entityType}: the breaker tripped on ${breakerStopPages} pages in a row; stopping the walk at the last checkpoint: ${halt}`)
+				break
+			}
 		}
 	} catch (err) {
 		if (!(err instanceof StopRun)) throw err
@@ -668,12 +698,6 @@ export async function syncEntityType<T extends { id: number }>(
 	// other failure, from an outage of the whole path, which holds the cursor.
 	const tripped = breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
 	const outage = breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
-	// Consecutive tripped runs, and when the first of them ran. A cluster of
-	// games failing the same way can trip the breaker every night (re-scanned
-	// games with existing contributions skip before writing, so write attempts
-	// stay low), so the exemption is bounded.
-	const tripsKey = `breaker_trips_${entityType}`
-	const previousTrips = state.getMetaNumber(tripsKey) ?? 0
 
 	/** Charge one failed run to each entity's streak: it joins (or stays in) the retry queue, or is given up. */
 	const charge = (failures: QueuedFailure[]) => {
