@@ -466,7 +466,7 @@ describe('syncEntityType cursor', () => {
 })
 
 describe('breakerTrips', () => {
-	const limits = { ratio: 0.2, minFailures: 5, sameError: 10 }
+	const limits = { ratio: 0.2, minFailures: 5, sameError: 10, sameErrorRatio: 0.05 }
 
 	test('never trips below the minimum, even at 100%', () => {
 		expect(breakerTrips(['a', 'b', 'c', 'd'], 0, limits)).toBeNull()
@@ -477,9 +477,15 @@ describe('breakerTrips', () => {
 		expect(breakerTrips(['a', 'b', 'c', 'd', 'e'], 30, limits)).toBeNull()
 	})
 
-	test('trips when enough failures share one error shape', () => {
+	test('trips when enough failures share one error shape and are more than 5% of writes', () => {
 		const msgs = Array.from({ length: 10 }, (_, i) => `script error for game ${i} at at://did:web:x/g/${i}`)
-		expect(breakerTrips(msgs, 1000, limits)).toMatch(/share one error/)
+		expect(breakerTrips(msgs, 100, limits)).toMatch(/share one error/)
+		expect(breakerTrips(msgs, 1000, limits)).toBeNull()
+	})
+
+	test('a few hundred identical failures in a 10k-write run do not trip it', () => {
+		const msgs = Array.from({ length: 297 }, (_, i) => `createContribution returned 500: {"error":"script_error","line":null,"message":"PDS createRecord failed for ${i}"}`)
+		expect(breakerTrips(msgs, 10_202, limits)).toBeNull()
 	})
 })
 
@@ -1073,6 +1079,87 @@ describe('checkpoints and the run budget', () => {
 		expect(partial.stopped).toBe(BudgetStop.Writes)
 		expect(partial.cursorAlert).toBe(true)
 		expect(needsAttention(partial)).toBe(true)
+	})
+
+	const sameError = (id: number) => new ContributionRequestError('createContribution', 500, `script error for game ${id}`)
+	const tenFailing = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+	test('a stuck breaker keeps checkpointing past a tripped page', async () => {
+		state.setMeta('breaker_trips_game', '3')
+		const client = writingClient((id) => (tenFailing.includes(id) ? sameError(id) : null))
+		await expect(syncEntityType(config(client), pagedIgdb([tenFailing, [1, 2], [3]], 2), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2)
+		expect(state.getRetryQueue('game').map((e) => e.runs)).toEqual(Array(10).fill(0))
+	})
+
+	test('the walk stops once the breaker trips on three pages in a row', async () => {
+		const client = writingClient((id) => (tenFailing.includes(id) ? sameError(id) : null))
+		const r = await syncEntityType(config(client), pagedIgdb([tenFailing, [1], [2], [3], [4]]), {} as AtprotoClient, state)
+		expect(client.createContribution).toHaveBeenCalledTimes(12)
+		expect(r.systemic).toBeGreaterThan(0)
+		expect(r.cursorAdvanced).toBe(false)
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
+	})
+
+	test('a budget stop after a trip still advances the cursor through the stuck escape', async () => {
+		state.setMeta('breaker_trips_game', '3')
+		const budget = new RunBudget(Number.MAX_SAFE_INTEGER, 12)
+		const client = writingClient((id) => (tenFailing.includes(id) ? sameError(id) : null))
+		const r = await syncEntityType(config(client, { budget }), pagedIgdb([tenFailing, [1, 2], [3, 4]]), {} as AtprotoClient, state)
+		expect(r.stopped).toBe(BudgetStop.Writes)
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2)
+		expect(state.getFailureStreak('game', '11')).toBe(1)
+		expect(state.getMetaNumber('breaker_trips_game')).toBe(4)
+	})
+
+	const gateway = (id: number) => new ContributionRequestError('createContribution', 503, `Service Unavailable for game ${id}`)
+
+	test('an outage still blocks checkpoints while the breaker is stuck', async () => {
+		state.setMeta('breaker_trips_game', '3')
+		const client = writingClient((id) => (tenFailing.includes(id) ? gateway(id) : null))
+		await expect(syncEntityType(config(client), pagedIgdb([tenFailing, [1, 2], [3]], 2), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
+	})
+
+	test('ten identical gateway errors hold the cursor however many good writes came first', async () => {
+		const good = Array.from({ length: 300 }, (_, i) => 1000 + i)
+		const client = writingClient((id) => (tenFailing.includes(id) ? gateway(id) : null))
+		await expect(syncEntityType(config(client), pagedIgdb([good, tenFailing, [1]], 2), {} as AtprotoClient, state)).rejects.toThrow('killed')
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 1)
+	})
+
+	test('the count of tripped pages starts over once a trip clears', async () => {
+		const words = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet']
+		const failing = new Map([...[1, 2, 3, 4, 5, 41, 42, 43, 44, 45].entries()].map(([i, id]) => [id, words[i]!]))
+		const client = writingClient((id) => (failing.has(id) ? new ContributionRequestError('createContribution', 500, `${failing.get(id)} broke`) : null))
+		const recovered = Array.from({ length: 30 }, (_, i) => 100 + i)
+		const r = await syncEntityType(config(client, { breakerStopPages: 2 }), pagedIgdb([[1, 2, 3, 4, 5], recovered, [41, 42, 43, 44, 45], [6], [7]]), {} as AtprotoClient, state)
+		expect(client.createContribution).toHaveBeenCalledTimes(41)
+		expect(r.cursorAdvanced).toBe(false)
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR + 2)
+	})
+
+	test('SYNC_BREAKER_SAME_ERROR_RATIO=0 turns the same-error ratio off', async () => {
+		vi.stubEnv('SYNC_BREAKER_SAME_ERROR_RATIO', '0')
+		try {
+			const good = Array.from({ length: 300 }, (_, i) => 1000 + i)
+			const client = writingClient((id) => (tenFailing.includes(id) ? sameError(id) : null))
+			const r = await syncEntityType(config(client), pagedIgdb([good, tenFailing]), {} as AtprotoClient, state)
+			expect(r.systemic).toBeGreaterThan(0)
+			expect(r.cursorAdvanced).toBe(false)
+		} finally {
+			vi.unstubAllEnvs()
+		}
+	})
+
+	test('when the breaker stop and the budget land on the same page, the breaker stop wins', async () => {
+		const budget = new RunBudget(Number.MAX_SAFE_INTEGER, 12)
+		const client = writingClient((id) => (tenFailing.includes(id) ? sameError(id) : null))
+		const r = await syncEntityType(config(client, { budget }), pagedIgdb([tenFailing, [1], [2], [3]]), {} as AtprotoClient, state)
+		expect(client.createContribution).toHaveBeenCalledTimes(12)
+		expect(r.stopped).toBeUndefined()
+		expect(r.systemic).toBeGreaterThan(0)
+		expect(state.getLastSyncAt('game')).toBe(PREVIOUS_CURSOR)
 	})
 
 	test('the budget stops the pass between pages; the cursor stays at the last checkpoint and nothing alerts', async () => {
