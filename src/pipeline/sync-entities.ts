@@ -275,6 +275,13 @@ function envNumber(name: string, fallback: number): number {
 	return Number.isFinite(value) && value > 0 ? value : fallback
 }
 
+/** Like envNumber, but 0 is a valid setting (it turns the ratio off). */
+function envRatio(name: string, fallback: number): number {
+	const raw = process.env[name]
+	const value = Number(raw)
+	return raw !== undefined && raw !== '' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
 /** Deep-compare two records, ignoring the `$type` field added by the PDS. */
 function recordsEqual(
 	existing: Record<string, unknown>,
@@ -366,7 +373,7 @@ export async function syncEntityType<T extends { id: number }>(
 	const succeeded = (key: string) => state.clearFailureStreak(entityType, key)
 	const breakerMinFailures = config.breakerMinFailures ?? envNumber('SYNC_BREAKER_MIN_FAILURES', 5)
 	const breakerSameError = config.breakerSameError ?? envNumber('SYNC_BREAKER_SAME_ERROR', 10)
-	const breakerSameErrorRatio = config.breakerSameErrorRatio ?? envNumber('SYNC_BREAKER_SAME_ERROR_RATIO', 0.05)
+	const breakerSameErrorRatio = config.breakerSameErrorRatio ?? envRatio('SYNC_BREAKER_SAME_ERROR_RATIO', 0.05)
 	const breakerStopPages = config.breakerStopPages ?? envNumber('SYNC_BREAKER_STOP_PAGES', 3)
 	const maxBreakerTrips = config.maxBreakerTrips ?? envNumber('SYNC_BREAKER_MAX_TRIPS', 3)
 	// Writes this run attempted: createContribution calls on the contribution
@@ -428,6 +435,8 @@ export async function syncEntityType<T extends { id: number }>(
 	}
 
 	const limits: BreakerLimits = { ratio: entityFailureRatio, minFailures: breakerMinFailures, sameError: breakerSameError, sameErrorRatio: breakerSameErrorRatio }
+	// Ten identical timeouts or gateway errors are an outage however many good writes came first.
+	const outageLimits: BreakerLimits = { ...limits, sameErrorRatio: 0 }
 
 	// Consecutive tripped runs. A cluster of games failing the same way can
 	// trip the breaker every night (re-scanned games with existing
@@ -443,15 +452,17 @@ export async function syncEntityType<T extends { id: number }>(
 	/**
 	 * Queue the failures since the last checkpoint, then move the cursor past
 	 * this page. While the breaker trips the page is skipped and the next page
-	 * decides again; returns why the walk should stop once it has tripped on
-	 * breakerStopPages pages in a row. A failure with no key stops checkpoints
-	 * for the run.
+	 * decides again. The breaker counts the whole run, so it trips on the page
+	 * where it first trips and on each page after until the ratio recovers;
+	 * returns why the walk should stop when that reaches breakerStopPages in a
+	 * row (breakerStopPages - 1 pages after the first trip). A failure with no
+	 * key stops checkpoints for the run.
 	 */
 	const advanceCheckpoint = (to: number): string | undefined => {
 		if (unkeyedFailures > 0) checkpointing = false
 		if (!checkpointing) return undefined
 		const trip = (breakerStuck ? null : breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits))
-			?? breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
+			?? breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, outageLimits)
 		if (trip) {
 			trippedPages++
 			return trippedPages >= breakerStopPages ? trip : undefined
@@ -674,7 +685,7 @@ export async function syncEntityType<T extends { id: number }>(
 			config.budget?.spend(writeAttempts - writesBefore)
 			const halt = checkpoint === undefined ? undefined : advanceCheckpoint(checkpoint)
 			if (halt) {
-				console.error(`[sync] [ALERT] ${entityType}: the breaker tripped on ${breakerStopPages} pages in a row; stopping the walk at the last checkpoint: ${halt}`)
+				console.error(`[sync] [ALERT] ${entityType}: the breaker still trips ${breakerStopPages - 1} page(s) after it first tripped; stopping the walk at the last checkpoint: ${halt}`)
 				break
 			}
 		}
@@ -697,7 +708,7 @@ export async function syncEntityType<T extends { id: number }>(
 	// rate limits) tell a few unlucky requests, which are queued like any
 	// other failure, from an outage of the whole path, which holds the cursor.
 	const tripped = breakerTrips(entityFailures.map((f) => f.message), writeAttempts, limits)
-	const outage = breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, limits)
+	const outage = breakerTrips(systemicFailures.map((f) => f.message), writeAttempts, outageLimits)
 
 	/** Charge one failed run to each entity's streak: it joins (or stays in) the retry queue, or is given up. */
 	const charge = (failures: QueuedFailure[]) => {
