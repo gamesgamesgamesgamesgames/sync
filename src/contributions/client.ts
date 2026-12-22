@@ -2,7 +2,7 @@ import { HappyViewNodeClient } from '@happyview/oauth-client-node'
 import { FileStorage } from './storage.js'
 import { fetchWithRetry, type RetryOptions } from './retry.js'
 import { PdsResolver, SAFE_READ_TIMEOUT_MS, readCapped } from '../atproto/pds-resolver.js'
-import { findBlob, uploadUnlessStored, type BlobCid, type UploadedBlob } from '../atproto/blobs.js'
+import { findBlob, parseBlobCid, uploadUnlessStored, type BlobPresence, type UploadedBlob } from '../atproto/blobs.js'
 
 const MAX_RECORD_BYTES = 2 * 1024 * 1024
 
@@ -123,12 +123,7 @@ export class ContributionClient {
 		}
 
 		const session = this.session
-		const find = async (cid: BlobCid) => findBlob(
-			{ service: await this.pdsResolver.resolve(session.did), did: session.did },
-			cid,
-			this.fetchImpl,
-		)
-		return uploadUnlessStored(data, find, async () => {
+		return uploadUnlessStored(data, (cid) => this.findBlob(session.did, cid), async () => {
 			const response = await fetchWithRetry('uploadBlob', () => session.fetchHandler(
 				`${this.instanceUrl}/xrpc/com.atproto.repo.uploadBlob`,
 				{
@@ -143,9 +138,9 @@ export class ContributionClient {
 				throw new ContributionRequestError('uploadBlob', response.status, errorBody)
 			}
 
-			const result = await response.json() as { blob: UploadedBlob }
+			const result = await response.json() as { blob: { ref: { $link: string }; mimeType: string; size: number } }
 			return {
-				ref: result.blob.ref,
+				ref: { $link: parseBlobCid(result.blob.ref.$link) },
 				mimeType: result.blob.mimeType,
 				size: result.blob.size,
 			}
@@ -189,26 +184,17 @@ export class ContributionClient {
 		return result as Record<string, unknown> | null
 	}
 
-	/**
-	 * Whether an allowlisted repo's PDS holds a blob, through the public
-	 * com.atproto.sync.getBlob. The body is never read. Throws on anything but
-	 * 200 or a not-found answer.
-	 */
+	/** Whether an allowlisted repo's PDS holds a blob. */
 	async hasBlob(did: string, cid: string): Promise<boolean> {
+		return (await this.findBlob(did, cid)).kind === 'stored'
+	}
+
+	private async findBlob(did: string, cid: string): Promise<BlobPresence> {
 		if (!this.canReadRepo(did)) {
 			throw new RecordReadNotAllowedError(did)
 		}
-		const pds = await this.pdsResolver.resolve(did)
-		const url = `${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
-		const response = await fetchWithRetry('getBlob', () => this.fetchImpl(url, {
-			redirect: 'error',
-			signal: AbortSignal.timeout(SAFE_READ_TIMEOUT_MS),
-		}), this.retry)
-		const status = response.status
-		await response.body?.cancel().catch(() => undefined)
-		if (status === 200) return true
-		if (status === 404 || status === 400) return false
-		throw new RecordReadError(`at://${did}/blob/${cid}`, status, 'getBlob')
+		const service = await this.pdsResolver.resolve(did)
+		return findBlob({ service, did }, cid, { fetch: this.fetchImpl, retry: this.retry })
 	}
 
 	/** Whether the sync account's own PDS already holds a blob. */

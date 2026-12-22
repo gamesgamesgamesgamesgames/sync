@@ -9,7 +9,8 @@ import { AtpAgent } from '@atproto/api'
 import { XRPCError } from '@atproto/xrpc'
 import { countdownSleep } from '../helpers.js'
 import { toPlainJson } from './lex-json.js'
-import { findBlob, uploadUnlessStored, type BlobCid, type UploadedBlob } from './blobs.js'
+import { findBlob, parseBlobCid, uploadUnlessStored, type UploadedBlob } from './blobs.js'
+import type { RetryOptions } from '../contributions/retry.js'
 
 export class AtprotoClient {
 	private agent: AtpAgent
@@ -108,17 +109,17 @@ export class AtprotoClient {
 	 * rate-limit reset. For best-effort copies that must not stall the caller.
 	 */
 	async uploadBlobOnce(data: Uint8Array, mimeType: string): Promise<UploadedBlob> {
-		return uploadUnlessStored(data, (cid) => this.findBlob(cid), () => this.sendBlob(data, mimeType))
+		return uploadUnlessStored(data, (cid) => this.findBlob(cid, { maxRetries: 0 }), () => this.sendBlob(data, mimeType))
 	}
 
-	private findBlob(cid: BlobCid) {
-		return findBlob({ service: this.service, did: this.did }, cid)
+	private findBlob(cid: string, retry?: RetryOptions) {
+		return findBlob({ service: this.service, did: this.did }, cid, { retry })
 	}
 
 	private async sendBlob(data: Uint8Array, mimeType: string): Promise<UploadedBlob> {
 		const response = await this.agent.uploadBlob(data, { encoding: mimeType })
 		return {
-			ref: { $link: response.data.blob.ref.toString() },
+			ref: { $link: parseBlobCid(response.data.blob.ref.toString()) },
 			mimeType: response.data.blob.mimeType,
 			size: response.data.blob.size,
 		}

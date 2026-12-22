@@ -22,7 +22,7 @@ import { AtpAgent } from '@atproto/api'
 import { S3Client, DeleteObjectsCommand } from '@aws-sdk/client-s3'
 import Database from 'better-sqlite3'
 import { countdownSleep } from './helpers.js'
-import { findBlob, uploadUnlessStored } from './atproto/blobs.js'
+import { findBlob, parseBlobCid, uploadUnlessStored } from './atproto/blobs.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -150,7 +150,7 @@ async function phase1(agent: AtpAgent, db: Database.Database): Promise<Map<strin
 					const repo = { service: PDS_SERVICE, did: agent.session!.did }
 					const resp = await ulPool.run(() => uploadUnlessStored(imageBuffer, (cid) => findBlob(repo, cid), async () => {
 						const r = await agent.uploadBlob(imageBuffer, { encoding: 'image/jpeg' })
-						return { ref: { $link: r.data.blob.ref.toString() }, mimeType: r.data.blob.mimeType, size: r.data.blob.size }
+						return { ref: { $link: parseBlobCid(r.data.blob.ref.toString()) }, mimeType: r.data.blob.mimeType, size: r.data.blob.size }
 					}))
 					newCid = resp.ref.$link
 					newSize = resp.size
