@@ -7,11 +7,12 @@ import { diffGameRecord, pickContributableFields } from '../contributions/diff.j
 import { MirroringBlobUploader, type BlobUploader } from '../media.js'
 import type { IGDBClient } from '../igdb/client.js'
 import type { StateManager } from '../state.js'
+import type { BlobCid } from './blobs.js'
 
 const CID_A = 'bafkreie6btijqtnjfflucdqdnzzseae4dclsga3wym7enzfng3awdfpdv4'
 const CID_B = 'bafkreieihvbuiieft65kkdli5ijae3iaauixzr3nialmeputbetvc6262i'
 
-const plainBlob = (cid: string) => ({ $type: 'blob', ref: { $link: cid }, mimeType: 'image/jpeg', size: 22505 })
+const plainBlob = (cid: string) => ({ $type: 'blob', ref: { $link: cid as BlobCid }, mimeType: 'image/jpeg', size: 22505 })
 
 /** A stored game record exactly as a raw PDS read returns it. */
 const storedGame = () => ({

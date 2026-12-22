@@ -1,4 +1,5 @@
 import { describe, test, expect, vi, afterEach } from 'vitest'
+import type { BlobCid } from './atproto/blobs.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -9,7 +10,7 @@ import { ContributionRequestError, type ContributionClient } from './contributio
 import type { IGDBClient } from './igdb/client.js'
 
 const GAME_URI = 'at://did:web:gamesgamesgamesgames.games/games.gamesgamesgamesgames.game/g1'
-const blob = (cid: string) => ({ ref: { $link: cid }, mimeType: 'image/jpeg', size: 3 })
+const blob = (cid: string) => ({ ref: { $link: cid as BlobCid }, mimeType: 'image/jpeg', size: 3 })
 
 afterEach(() => {
 	vi.useRealTimers()

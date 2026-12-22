@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net'
 import { ContributionClient } from './client.js'
 import { PdsResolver } from '../atproto/pds-resolver.js'
 import { syncGameViaContribution } from './handler.js'
+import type { BlobCid } from '../atproto/blobs.js'
 
 const DID = 'did:plc:fixturegames'
 /** Blobs the fixture PDS holds for DID. */
@@ -115,11 +116,11 @@ describe('contributor blobs over real HTTP', () => {
 			setBlobInContributor: (id: string, cid: string) => { contributor.set(id, cid) },
 		}
 		const primary = { uploadBlob: async (_d: Uint8Array, _m: string, o?: { imageId?: string }) => {
-			const cid = o?.imageId === 'coOld' ? 'bafyOld' : 'bafyHeld'
+			const cid = (o?.imageId === 'coOld' ? 'bafyOld' : 'bafyHeld') as BlobCid
 			PDS_BLOBS.add(cid)
 			return { ref: { $link: cid }, mimeType: 'image/jpeg', size: 64 }
 		} }
-		const uploader = new MirroringBlobUploader(primary, { uploadBlobOnce: async () => ({ ref: { $link: 'x' }, mimeType: 'image/jpeg', size: 1 }) }, ledger, c)
+		const uploader = new MirroringBlobUploader(primary, { uploadBlobOnce: async () => ({ ref: { $link: 'x' as BlobCid }, mimeType: 'image/jpeg', size: 1 }) }, ledger, c)
 		const cache = new Map([
 			['coHeld', { ref: { $link: 'bafyHeld' }, mimeType: 'image/jpeg', size: 64 }],
 			['coOld', { ref: { $link: 'bafyOld' }, mimeType: 'image/jpeg', size: 64 }],

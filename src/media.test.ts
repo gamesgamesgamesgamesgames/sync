@@ -1,11 +1,12 @@
 import { describe, test, expect, vi, afterEach } from 'vitest'
+import type { BlobCid } from './atproto/blobs.js'
 import { MirroringBlobUploader, assertCatalogueAccount, buildMediaItemsConcurrent, uploadIGDBImage, type BlobUploader, type MirrorTarget, type MirrorLedger } from './media.js'
 import { mapGame } from './atproto/mapping.js'
 import type { AtprotoClient } from './atproto/client.js'
 import type { IGDBClient } from './igdb/client.js'
 import type { StateManager } from './state.js'
 
-const blob = (cid: string) => ({ ref: { $link: cid }, mimeType: 'image/jpeg', size: 3 })
+const blob = (cid: string) => ({ ref: { $link: cid as BlobCid }, mimeType: 'image/jpeg', size: 3 })
 
 function ledger(mirrored: string[] = []): MirrorLedger & { set: Set<string> } {
 	const set = new Set(mirrored)
