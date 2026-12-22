@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFile, writeFile, unlink, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, rename, unlink, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 const DEFAULT_DIR = join(process.cwd(), '.happyview-sessions')
@@ -25,8 +25,12 @@ export class FileStorage {
 	}
 
 	async set(key: string, value: string): Promise<void> {
-		await mkdir(dirname(this.path(key)), { recursive: true })
-		await writeFile(this.path(key), value, 'utf-8')
+		const file = this.path(key)
+		await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+		// Renamed into place so a file left with looser permissions is replaced at 0600.
+		const temp = `${file}.${process.pid}.tmp`
+		await writeFile(temp, value, { encoding: 'utf-8', mode: 0o600 })
+		await rename(temp, file)
 	}
 
 	async delete(key: string): Promise<void> {
