@@ -8,8 +8,9 @@
 import type { IGDBClient } from './igdb/client.js'
 import type { StateManager } from './state.js'
 import { ConcurrencyPool } from './concurrency.js'
+import type { UploadedBlob } from './atproto/blobs.js'
 
-export interface UploadedBlob { ref: { $link: string }; mimeType: string; size: number }
+export type { UploadedBlob }
 
 export interface UploadOptions {
 	/** The IGDB image the bytes came from, when there is one. */

@@ -9,13 +9,14 @@ import { AtpAgent } from '@atproto/api'
 import { XRPCError } from '@atproto/xrpc'
 import { countdownSleep } from '../helpers.js'
 import { toPlainJson } from './lex-json.js'
+import { findBlob, uploadUnlessStored, type BlobCid, type UploadedBlob } from './blobs.js'
 
 export class AtprotoClient {
 	private agent: AtpAgent
 	private did: string = ''
 	private totalRecordCount: number = 0
 
-	constructor(service: string) {
+	constructor(private readonly service: string) {
 		this.agent = new AtpAgent({ service })
 	}
 
@@ -94,30 +95,27 @@ export class AtprotoClient {
 		throw new Error(`[atproto] ${label} failed after ${maxRetries} retries`)
 	}
 
-	/** Upload a blob (image) to the PDS. */
-	async uploadBlob(
-		data: Uint8Array,
-		mimeType: string,
-	): Promise<{ ref: { $link: string }; mimeType: string; size: number }> {
-		return this.callWithRetry(async () => {
-			const response = await this.agent.uploadBlob(data, { encoding: mimeType })
-
-			return {
-				ref: { $link: response.data.blob.ref.toString() },
-				mimeType: response.data.blob.mimeType,
-				size: response.data.blob.size,
-			}
-		}, 'uploadBlob')
+	/** Upload a blob (image) to the PDS, unless the repo already holds it. */
+	async uploadBlob(data: Uint8Array, mimeType: string): Promise<UploadedBlob> {
+		return uploadUnlessStored(data, (cid) => this.findBlob(cid), () => this.callWithRetry(
+			() => this.sendBlob(data, mimeType),
+			'uploadBlob',
+		))
 	}
 
 	/**
 	 * Upload a blob with a single attempt: no retries and no waiting for a
 	 * rate-limit reset. For best-effort copies that must not stall the caller.
 	 */
-	async uploadBlobOnce(
-		data: Uint8Array,
-		mimeType: string,
-	): Promise<{ ref: { $link: string }; mimeType: string; size: number }> {
+	async uploadBlobOnce(data: Uint8Array, mimeType: string): Promise<UploadedBlob> {
+		return uploadUnlessStored(data, (cid) => this.findBlob(cid), () => this.sendBlob(data, mimeType))
+	}
+
+	private findBlob(cid: BlobCid) {
+		return findBlob({ service: this.service, did: this.did }, cid)
+	}
+
+	private async sendBlob(data: Uint8Array, mimeType: string): Promise<UploadedBlob> {
 		const response = await this.agent.uploadBlob(data, { encoding: mimeType })
 		return {
 			ref: { $link: response.data.blob.ref.toString() },
