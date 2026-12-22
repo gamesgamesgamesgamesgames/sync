@@ -2,6 +2,7 @@ import { HappyViewNodeClient } from '@happyview/oauth-client-node'
 import { FileStorage } from './storage.js'
 import { fetchWithRetry, type RetryOptions } from './retry.js'
 import { PdsResolver, SAFE_READ_TIMEOUT_MS, readCapped } from '../atproto/pds-resolver.js'
+import { findBlob, uploadUnlessStored, type BlobCid, type UploadedBlob } from '../atproto/blobs.js'
 
 const MAX_RECORD_BYTES = 2 * 1024 * 1024
 
@@ -116,32 +117,39 @@ export class ContributionClient {
 		console.log(`[contributions] Restored session for ${session.did}`)
 	}
 
-	async uploadBlob(data: Uint8Array, mimeType: string): Promise<{ ref: { $link: string }; mimeType: string; size: number }> {
+	async uploadBlob(data: Uint8Array, mimeType: string): Promise<UploadedBlob> {
 		if (!this.session) {
 			throw new Error('Not authenticated — call restore() first')
 		}
 
 		const session = this.session
-		const response = await fetchWithRetry('uploadBlob', () => session.fetchHandler(
-			`${this.instanceUrl}/xrpc/com.atproto.repo.uploadBlob`,
-			{
-				method: 'POST',
-				headers: { 'Content-Type': mimeType },
-				body: Buffer.from(data),
-			},
-		), this.retry)
+		const find = async (cid: BlobCid) => findBlob(
+			{ service: await this.pdsResolver.resolve(session.did), did: session.did },
+			cid,
+			this.fetchImpl,
+		)
+		return uploadUnlessStored(data, find, async () => {
+			const response = await fetchWithRetry('uploadBlob', () => session.fetchHandler(
+				`${this.instanceUrl}/xrpc/com.atproto.repo.uploadBlob`,
+				{
+					method: 'POST',
+					headers: { 'Content-Type': mimeType },
+					body: Buffer.from(data),
+				},
+			), this.retry)
 
-		if (!response.ok) {
-			const errorBody = await response.text()
-			throw new ContributionRequestError('uploadBlob', response.status, errorBody)
-		}
+			if (!response.ok) {
+				const errorBody = await response.text()
+				throw new ContributionRequestError('uploadBlob', response.status, errorBody)
+			}
 
-		const result = await response.json() as { blob: { ref: { $link: string }; mimeType: string; size: number } }
-		return {
-			ref: result.blob.ref,
-			mimeType: result.blob.mimeType,
-			size: result.blob.size,
-		}
+			const result = await response.json() as { blob: UploadedBlob }
+			return {
+				ref: result.blob.ref,
+				mimeType: result.blob.mimeType,
+				size: result.blob.size,
+			}
+		})
 	}
 
 	async getGameByIgdbId(igdbId: string, options: { includeOrgCredits?: boolean } = {}): Promise<GameLookupResult | null> {

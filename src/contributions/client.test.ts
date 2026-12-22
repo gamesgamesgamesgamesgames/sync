@@ -1,5 +1,6 @@
 import { describe, test, expect, vi } from 'vitest'
 import { ContributionClient, ContributionRequestError, RecordReadError, RecordReadNotAllowedError } from './client.js'
+import { blobCid } from '../atproto/blobs.js'
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
 	return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
@@ -166,6 +167,45 @@ describe('ContributionClient.getGameRecord', () => {
 		;(c as unknown as { session: unknown }).session = { did: 'did:plc:sync', fetchHandler: vi.fn() }
 		expect(await c.getRecord('games.gamesgamesgamesgames.contribution', 'h')).not.toBeNull()
 		expect(fetchImpl.mock.calls.map(([u]) => new URL(u as string).host)).toEqual(['plc.directory', 'pds.sync.test'])
+	})
+})
+
+describe('ContributionClient.uploadBlob', () => {
+	const held = new TextEncoder().encode('held')
+	const fresh = new TextEncoder().encode('fresh')
+
+	function withPds() {
+		const fetchImpl = vi.fn(async (input: string | URL) => {
+			const url = new URL(input)
+			if (url.host === 'plc.directory') {
+				return json(200, { id: 'did:plc:sync', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.sync.test' }] })
+			}
+			if (url.host === 'pds.sync.test' && url.pathname === '/xrpc/com.atproto.sync.getBlob') {
+				return url.searchParams.get('cid') === blobCid(held)
+					? new Response('img', { status: 200, headers: { 'content-type': 'image/jpeg' } })
+					: json(400, { error: 'BlobNotFound' })
+			}
+			throw new Error(`unexpected request to ${input}`)
+		})
+		const fetchHandler = vi.fn(async (_url: string, init: RequestInit) => {
+			const body = init.body as Buffer
+			return json(200, { blob: { ref: { $link: blobCid(body) }, mimeType: 'image/jpeg', size: body.byteLength } })
+		})
+		const c = client(fetchImpl as unknown as typeof fetch)
+		;(c as unknown as { session: unknown }).session = { did: 'did:plc:sync', fetchHandler }
+		return { c, fetchHandler }
+	}
+
+	test('skips a blob the sync account\'s PDS already holds', async () => {
+		const { c, fetchHandler } = withPds()
+		expect(await c.uploadBlob(held, 'image/jpeg')).toEqual({ ref: { $link: blobCid(held) }, mimeType: 'image/jpeg', size: held.byteLength })
+		expect(fetchHandler).not.toHaveBeenCalled()
+	})
+
+	test('uploads a blob it lacks through HappyView', async () => {
+		const { c, fetchHandler } = withPds()
+		expect((await c.uploadBlob(fresh, 'image/jpeg')).ref.$link).toBe(blobCid(fresh))
+		expect(fetchHandler).toHaveBeenCalledWith('https://hv.test/xrpc/com.atproto.repo.uploadBlob', expect.anything())
 	})
 })
 
