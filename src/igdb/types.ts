@@ -282,8 +282,32 @@ export const IGDB_PLATFORM_CATEGORY: Record<number, string> = {
 	6: 'computer',
 }
 
+export type WebsiteType =
+	| 'official'
+	| 'wiki'
+	| 'steam'
+	| 'gog'
+	| 'epicGames'
+	| 'itchIo'
+	| 'twitter'
+	| 'instagram'
+	| 'youtube'
+	| 'twitch'
+	| 'discord'
+	| 'reddit'
+	| 'facebook'
+	| 'wikipedia'
+	| 'bluesky'
+	| 'xbox'
+	| 'playstation'
+	| 'nintendo'
+	| 'meta'
+	| 'appleAppStore'
+	| 'googlePlay'
+	| 'other'
+
 /** IGDB website category enum → lexicon website type mapping */
-export const IGDB_WEBSITE_CATEGORY: Record<number, string> = {
+export const IGDB_WEBSITE_CATEGORY: Record<number, WebsiteType> = {
 	1: 'official',
 	2: 'wiki',
 	3: 'wikipedia',
@@ -292,9 +316,9 @@ export const IGDB_WEBSITE_CATEGORY: Record<number, string> = {
 	6: 'twitch',
 	8: 'instagram',
 	9: 'youtube',
-	10: 'other', // iPhone
-	11: 'other', // iPad
-	12: 'other', // Android
+	10: 'appleAppStore',
+	11: 'appleAppStore',
+	12: 'googlePlay',
 	13: 'steam',
 	14: 'reddit',
 	15: 'itchIo',
