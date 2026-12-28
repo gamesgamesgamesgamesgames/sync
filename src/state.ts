@@ -10,6 +10,8 @@
 
 import Database from 'better-sqlite3'
 
+import type { AppStoreTitleCache, CachedAppStoreTitle } from './apple/app-store.js'
+
 /**
  * How long a contributor blob confirmation is trusted when no contribution
  * references the blob. The contributor's PDS (Tranquil) deletes unreferenced
@@ -72,7 +74,7 @@ const ALL_PHASES: PhaseName[] = [
 	'syncGames',
 ]
 
-export class StateManager {
+export class StateManager implements AppStoreTitleCache {
 	private db: Database.Database
 
 	/** Expose the underlying SQLite database for ad-hoc tables (e.g. backfill progress). */
@@ -177,6 +179,14 @@ export class StateManager {
 				igdb_id INTEGER PRIMARY KEY,
 				game_type TEXT,
 				held_at INTEGER NOT NULL
+			);
+
+			-- App Store listing titles from Apple's lookup API. title is NULL
+			-- when Apple had no listing for the id.
+			CREATE TABLE IF NOT EXISTS app_store_titles (
+				app_id TEXT PRIMARY KEY,
+				title TEXT,
+				checked_at INTEGER NOT NULL
 			);
 
 			CREATE TABLE IF NOT EXISTS transformer_progress (
@@ -556,6 +566,22 @@ export class StateManager {
 				 ON CONFLICT(steam_id) DO UPDATE SET checked_at = excluded.checked_at`,
 			)
 			.run(steamId, at)
+	}
+
+	getAppStoreTitle(appId: string): CachedAppStoreTitle | undefined {
+		const row = this.db
+			.prepare('SELECT title, checked_at FROM app_store_titles WHERE app_id = ?')
+			.get(appId) as { title: string | null; checked_at: number } | undefined
+		return row ? { title: row.title, checkedAt: row.checked_at } : undefined
+	}
+
+	setAppStoreTitle(appId: string, title: string | null, checkedAt: number): void {
+		this.db
+			.prepare(
+				`INSERT INTO app_store_titles (app_id, title, checked_at) VALUES (?, ?, ?)
+				 ON CONFLICT(app_id) DO UPDATE SET title = excluded.title, checked_at = excluded.checked_at`,
+			)
+			.run(appId, title, checkedAt)
 	}
 
 	/** No-op — writes are immediate in SQLite. Kept for API compatibility. */

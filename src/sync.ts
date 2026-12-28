@@ -20,6 +20,7 @@ import { RunBudget } from './budget.js'
 import { IGDBClient } from './igdb/client.js'
 import { AtprotoClient } from './atproto/client.js'
 import { StateManager } from './state.js'
+import { AppStoreTitles } from './apple/app-store.js'
 import {
 	// mapPlatformFamily,
 	mapPlatform,
@@ -125,6 +126,7 @@ async function main() {
 	// and to the catalogue repo (for when auto-accept applies it).
 	assertCatalogueAccount(atproto.getDid(), process.env.PENTARACT_DID)
 	const blobUploader = new MirroringBlobUploader(contributionClient, atproto, state, contributionClient)
+	const appStoreTitles = new AppStoreTitles(state)
 
 	const shutdown = (signal: NodeJS.Signals, code: number) => {
 		console.log(`[shutdown] ${signal}: closing state; the next run resumes from the last finished page`)
@@ -247,7 +249,7 @@ async function main() {
 			}
 
 			gameTypes.set(String(item.id), typeof item.game_type === 'object' ? item.game_type?.type : undefined)
-			const record = await mapGame(item, igdb, atproto, state, { existingMedia, blobUploader })
+			const record = await mapGame(item, igdb, atproto, state, { existingMedia, blobUploader, appStoreTitles })
 			// The credits step writes this game's org.credit records once its
 			// catalogue game exists.
 			if (passes.has('orgCredits') && item.involved_companies?.length) {

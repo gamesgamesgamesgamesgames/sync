@@ -8,6 +8,7 @@ import type { AtprotoClient } from '../atproto/client.js'
 import { buildMediaItem, buildMediaItemsConcurrent } from '../media.js'
 import type { ImageTask, BlobUploader } from '../media.js'
 import { blobCid, toPlainJson } from './lex-json.js'
+import type { AppStoreTitles } from '../apple/app-store.js'
 import {
 	IGDB_PLATFORM_CATEGORY,
 	IGDB_WEBSITE_CATEGORY,
@@ -35,6 +36,7 @@ import type {
 	IGDBPlatformVersion,
 	IGDBWebsite as IGDBWebsiteType,
 	IGDBReleaseDate,
+	Website,
 } from '../igdb/types.js'
 
 const COLLECTION_PLATFORM = 'games.gamesgamesgamesgames.platform'
@@ -275,6 +277,8 @@ export interface MapGameOptions {
 	existingMedia?: Array<Record<string, unknown>>
 	/** Upload blobs to a different repo (e.g. igdb.kart.sh for contributions). */
 	blobUploader?: BlobUploader
+	/** Titles App Store links with their listing names. */
+	appStoreTitles?: AppStoreTitles
 }
 
 /**
@@ -585,7 +589,7 @@ export async function mapGame(
 
 	// Websites
 	if (igdb.websites && igdb.websites.length > 0) {
-		record.websites = mapWebsites(igdb.websites)
+		record.websites = await titleWebsites(mapWebsites(igdb.websites), options?.appStoreTitles)
 	}
 
 	// Language supports
@@ -681,7 +685,7 @@ export function mapOrgCredit(
 }
 
 /** Map IGDB websites (with category enum) to lexicon website objects. */
-function mapWebsites(websites: IGDBWebsiteType[]): Array<Record<string, unknown>> {
+function mapWebsites(websites: IGDBWebsiteType[]): Website[] {
 	return websites
 		.filter((w) => w.url)
 		.map((w) => {
@@ -692,6 +696,15 @@ function mapWebsites(websites: IGDBWebsiteType[]): Array<Record<string, unknown>
 				type: type ?? 'other',
 			}
 		})
+}
+
+export async function titleWebsites(websites: Website[], appStoreTitles?: AppStoreTitles): Promise<Website[]> {
+	if (!appStoreTitles) return websites
+	return Promise.all(websites.map(async (website) => {
+		if (website.type !== 'appleAppStore') return website
+		const title = await appStoreTitles.title(website.url)
+		return title ? { ...website, title } : website
+	}))
 }
 
 /** Group IGDB release_dates by platform into lexicon release objects. */

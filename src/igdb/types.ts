@@ -306,6 +306,12 @@ export type WebsiteType =
 	| 'googlePlay'
 	| 'other'
 
+export interface Website {
+	url: string
+	type: WebsiteType
+	title?: string
+}
+
 /** IGDB website category enum → lexicon website type mapping */
 export const IGDB_WEBSITE_CATEGORY: Record<number, WebsiteType> = {
 	1: 'official',
