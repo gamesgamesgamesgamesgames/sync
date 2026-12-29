@@ -104,3 +104,33 @@ describe('StateManager — steam_map', () => {
 		expect(state.getSteamIdsDueForMetacritic(10, 5_000)).toEqual(['20', '10'])
 	})
 })
+
+describe('StateManager — app_store_titles', () => {
+	let dbPath: string
+	let state: StateManager
+
+	beforeEach(() => {
+		dbPath = join(tmpdir(), `state-test-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`)
+		state = new StateManager(dbPath)
+	})
+
+	afterEach(() => {
+		state.close()
+		for (const suffix of ['', '-wal', '-shm']) {
+			const file = dbPath + suffix
+			if (existsSync(file)) unlinkSync(file)
+		}
+	})
+
+	it('stores titles and misses, and overwrites on a later check', () => {
+		expect(state.getAppStoreTitle('6502451661')).toBeUndefined()
+
+		state.setAppStoreTitle('6502451661', 'Balatro+', 1_000)
+		state.setAppStoreTitle('6502453075', null, 1_000)
+		expect(state.getAppStoreTitle('6502451661')).toEqual({ title: 'Balatro+', checkedAt: 1_000 })
+		expect(state.getAppStoreTitle('6502453075')).toEqual({ title: null, checkedAt: 1_000 })
+
+		state.setAppStoreTitle('6502453075', 'Balatro', 2_000)
+		expect(state.getAppStoreTitle('6502453075')).toEqual({ title: 'Balatro', checkedAt: 2_000 })
+	})
+})
